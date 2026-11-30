@@ -192,3 +192,18 @@ class BasicModule:
     def _check_is_correct_type(self, x):
         if not isinstance(x, BasicTensor):
             raise TypeError("input must be a BasicTensor")
+
+    @staticmethod
+    def _to_tuple(value, value_name, minimum = 1):
+        if isinstance(value, int):
+            if value < minimum:
+                raise ValueError(f"{value_name} must be >= {minimum}, given {value}")
+            return value, value
+        elif isinstance(value, tuple):
+            if len(value) != 2:
+                raise ValueError(f"If {value_name} is given as a tuple, it must have a len of exactly two.")
+            if value[0] < minimum or value[1] < minimum:
+                raise ValueError(f"{value_name} must be >= {minimum}, given : {value}")
+            return value
+        else:
+            raise TypeError(f"{value_name} must either be a int or a tuple of len = 2.")

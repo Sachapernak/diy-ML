@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import reduce
 from typing import Callable
 
 import numpy as np
@@ -129,7 +130,11 @@ class BasicTensor:
     def dtype(self):
         return self.data.dtype
 
-    def backward(self):
+    @property
+    def ndim(self):
+        return self.data.ndim
+
+    def backward(self, retain_graph = False):
         """
         Fonction pour calculer le gradient
 
@@ -140,6 +145,9 @@ class BasicTensor:
             1. On calcul l'ordre dans le graph de calcul
             2. On init le gradient à 1.0
             3. Pour chaque element dans l'ordre, on appelle sa fonction backward (si il en a une)
+            4. On vide le graphe si retain_graph est a false -> t._backward = None et t.parents = []
+               Permet d'eviter de remplir la mémoire avec les graphes des batchs précédents
+
         """
 
         if self.data.size != 1:
@@ -147,11 +155,18 @@ class BasicTensor:
 
         order = self._backward_order()
 
+        for t in order:
+            if t._backward is not None:
+                t.grad = None
+
         self.grad = np.ones_like(self.data)
 
         for t in order:
             if t._backward is not None:
                 t._backward()
+                if not retain_graph:
+                    t._backward = None
+                    t.parents = []
 
     def zero_grad(self):
         self.grad = None
@@ -692,6 +707,47 @@ class BasicTensor:
 
         return out
 
+    def max_pool2d(self,
+                     kernel:tuple = (2, 2),
+                     stride = None,
+                     dilation= (1,1) ,):
+        """
+        Fait un max pool en 2D suivant un kernel
+
+        :param kernel:
+            tuple decrivant la taille du kernel du max pool
+        :param stride:
+            le nombre de case à sauter dans chaque direction d'image au format (hauteur, largeur).
+            Si 'None', elle devient égale au kernel pour eviter que deux zone se chevauche.
+        :param dilation:
+            espace entre les point du kernel, de shape (hauteur, largeur)
+        :return:
+            BasicTensor de shape (Batch, C, h_out, w_out)
+        """
+
+        if stride is None:
+            stride = kernel
+
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_h = kernel[0]
+        k_w = kernel[1]
+
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        # meme chose qu'avec le cross_corr2d
+        data = (self[...,
+        u * dilation[0]: u * dilation[0] + stride[0] * (h_out - 1) + 1: stride[0],
+        v * dilation[1]: v * dilation[1] + stride[1] * (w_out - 1) + 1: stride[1],]
+                   for u in range(0, k_h) for v in range(0, k_w)
+                )
+
+        # reduce pour faire le maximum deux à deux
+        out = reduce(BasicTensor.maximum, data)
+
+        return out
 
 
     def lse(self, axis=-1, keepdims=False):
@@ -957,6 +1013,43 @@ class BasicTensor:
                     tensor._accumulate(np.take(out.grad, i, axis=axis))
 
             out._backward = _backward
+        return out
+
+    def zero_pad2D(self, padding_size):
+        """
+        Ajoute un padding de zero, en 2D
+        :param padding_size:
+            int ou tuple 2D. Si c'est un int, le padding sera (padding_size * padding_size)
+        :return:
+        """
+        if isinstance(padding_size, int):
+            if padding_size < 0:
+                raise ValueError("Padding size cannot be negative")
+            p = padding_size, padding_size
+        elif isinstance(padding_size, tuple):
+            if len(padding_size) != 2:
+                raise ValueError(f"If Padding size is passed as a tuple, it's len should be equal to two. Got {padding_size}.")
+            if padding_size[0] < 0 or padding_size[1] < 0:
+                raise ValueError("Padding size cannot be negative")
+            p = padding_size
+        else:
+            raise TypeError("Padding size should be either a int or a tuple of len 2")
+
+        original_h = self.data.shape[-2]
+        original_w = self.data.shape[-1]
+
+        data = np.pad(self.data, [(0, 0)] * (self.data.ndim - 2) + [(p[0], p[0]), (p[1], p[1])])
+        out = BasicTensor._from_op(data)
+
+        if BasicTensor._needs_grad(self):
+            out.requires_grad = True
+            out.parents = [self]
+
+            def _backward():
+                self._accumulate(out.grad[..., p[0] : p[0] + original_h, p[1] : p[1] + original_w])
+
+            out._backward = _backward
+
         return out
 
     # =============

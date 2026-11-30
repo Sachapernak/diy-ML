@@ -119,3 +119,150 @@ class Normalize(BasicModule):
     def forward(self, x: BasicTensor) -> BasicTensor:
         self._check_is_correct_type(x)
         return (x - self.moyenne) / self.ecart_type
+
+
+class Conv2D(BasicModule):
+    """
+        Layer convolutionnel en 2D
+    """
+    def __init__(self,
+                 in_channel : int,
+                 out_channel : int,
+                 kernel : int | tuple[int, int],
+                 stride : int | tuple[int, int] = 1,
+                 dilation : int | tuple[int, int] = 1,
+                 padding_size : int | tuple[int, int] = 0,
+                 padding_mode = 'zero',
+                 rng: np.random.Generator | None = None,
+                 init=Init.he_,
+                 bias = True ):
+        """
+        Créer un layer de convolution 2D
+
+        :param in_channel:
+            Nombre de channel d'entrée de l'image
+        :param out_channel:
+            Nombre de channel de sortie a produire
+        :param kernel:
+            tuple 2D ou int qui décrit la taille du kernel. Si int, produit un kernel carrée de taille (kernel, kernel)
+        :param stride:
+            tuple 2D ou int qui décrit la stride.
+        :param dilation:
+            tuple 2D ou int qui décrit la dilation
+        :param padding_size:
+            tuple 2D ou int qui décrit le padding
+        :param padding_mode:
+            mode de padding a utiliser.
+        :param rng:
+            generateur rng numpy pour la reproductibilité
+        :param init:
+            méthode d'initialisation des param et poids
+        :param bias:
+            ajouter ou non un biais
+        """
+        super().__init__()
+
+        self.init = init
+        self.rng = rng if rng is not None else np.random.default_rng()
+
+        self.in_channel = in_channel
+        self.out_channel = out_channel
+
+        self.kernel = self._to_tuple(kernel, "kernel")
+        self.stride = self._to_tuple(stride, "stride")
+        self.dilation = self._to_tuple(dilation, "dilation")
+        self.padding_size = self._to_tuple(padding_size, "padding_size", minimum = 0)
+
+        self.padding_mode = padding_mode
+
+        supported_padding = ['zero']
+
+        if self.padding_mode not in supported_padding:
+            raise ValueError(f"Padding mode {self.padding_mode} is not supported. Supported padding : {supported_padding}")
+
+
+        self.bias = None
+        if bias:
+            self.bias = BasicParameter(np.zeros(out_channel))
+
+
+        # format des kernel : C_out, C_in, kernel_height, kernel_width
+        self.weight = BasicParameter(np.zeros((self.out_channel, self.in_channel, self.kernel[0], self.kernel[1],)))
+
+        self.reset_parameters()
+
+
+    def reset_parameters(self):
+        self.init(self.weight, self.rng)
+
+        if self.bias is not None:
+            Init.zeros_(self.bias)
+
+    def forward(self, x: BasicTensor) -> BasicTensor:
+        self._check_is_correct_type(x)
+
+        if x.ndim != 4:
+            raise ValueError("Le Tensor doit être de dimension 4")
+
+        if self.padding_size != (0,0):
+            x = x.zero_pad2D(self.padding_size)
+
+        if x.shape[1] != self.in_channel:
+            raise ValueError(f"Expected {self.in_channel} input but got {x.shape[1]}.")
+        return x.cross_corr2d(self.weight, self.stride, self.dilation, self.bias)
+
+
+class Unsqueeze(BasicModule):
+    """
+        Ajoute une dimension a l'axe indiqué
+    """
+    def __init__(self, axis: int):
+        """
+        :param axis:
+            axe où ajouter la dimension
+        :return:
+        """
+        super().__init__()
+        self.axis = axis
+
+    def forward(self, x: BasicTensor) -> BasicTensor:
+        self._check_is_correct_type(x)
+        return x.expand_dims(axis=self.axis)
+
+
+class MaxPool2D(BasicModule):
+    """
+        fait un maxpool en 2D
+    """
+    def __init__(self,
+                 kernel: int | tuple = (2, 2),
+                 stride = None,
+                 dilation= (1,1) ):
+        """
+        Fait un maxpool en 2D
+        :param kernel:
+            Kernel du maxpool. Par défaut 2 x 2 : divise les pixels par quatre (divise par 2 en longueur et 2 en largeur)
+        :param stride:
+            Stride du maxpool. Si none, devient egale au kernel
+        :param dilation:
+            Dilation du maxpool (espace entre les elements du kernel)
+        """
+
+        super().__init__()
+        self.kernel = self._to_tuple(kernel, "kernel")
+
+        if stride is None:
+            stride= self.kernel
+        self.stride = self._to_tuple(stride, "stride")
+
+        self.dilation = self._to_tuple(dilation, "dilation")
+
+
+
+    def forward(self, x: BasicTensor) -> BasicTensor:
+        self._check_is_correct_type(x)
+
+        return x.max_pool2d(self.kernel, self.stride, self.dilation)
+
+
+

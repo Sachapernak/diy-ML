@@ -3,6 +3,8 @@ Tests pour BasicTensor (autograd).
 """
 import pytest
 import numpy as np
+import gc
+import weakref
 
 from src.s00_autograd_and_tensors.autograd import BasicTensor, no_grad, default_dtype, get_default_dtype, \
     set_default_dtype
@@ -2012,3 +2014,287 @@ def test_cross_corr2d_comme_pytorch(shape_x, shape_k, stride, dilation):
     assert np.allclose(x.grad, tx.grad.numpy(), atol=1e-4)
     assert np.allclose(k.grad, tk.grad.numpy(), atol=1e-4)
     assert np.allclose(b.grad, tb.grad.numpy(), atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# zero_pad2D
+# ---------------------------------------------------------------------------
+
+# (shape de l'entree, padding) : 2, 3 et 4 axes, carre, rectangulaire, nul
+CAS_PAD = [
+    ((5, 5), 1),
+    ((3, 6, 4), (2, 1)),  # padding different en hauteur et en largeur
+    ((2, 3, 7, 5), (0, 3)),  # un seul des deux axes est padde
+    ((2, 1, 4, 4), 0),  # padding nul : rien ne change
+]
+
+
+@pytest.mark.parametrize("shape, padding", CAS_PAD)
+def test_zero_pad2D_comme_np_pad(shape, padding):
+    """Seuls les deux derniers axes sont paddes, avec des zeros."""
+    x0 = np.random.default_rng(0).standard_normal(shape).astype(np.float32)
+    p_h, p_w = (padding, padding) if isinstance(padding, int) else padding
+    attendu = np.pad(x0, [(0, 0)] * (x0.ndim - 2) + [(p_h, p_h), (p_w, p_w)])
+
+    sortie = BasicTensor(x0).zero_pad2D(padding)
+    assert sortie.shape == attendu.shape
+    assert np.array_equal(sortie.data, attendu)
+
+
+@pytest.mark.parametrize("shape, padding", CAS_PAD)
+def test_zero_pad2D_gradcheck(shape, padding):
+    """Le centre recoit son gradient, la bordure (des constantes) est jetee."""
+    rng = np.random.default_rng(1)
+    with default_dtype(np.float64):
+        x = BasicTensor(rng.standard_normal(shape), requires_grad=True)
+        poids = BasicTensor(rng.standard_normal(x.zero_pad2D(padding).shape))
+        gradcheck(lambda x: (x.zero_pad2D(padding) * poids).sum(), [x], eps=1e-6, atol=1e-6, rtol=1e-5)
+
+
+def test_zero_pad2D_le_gradient_est_la_tranche_centrale():
+    """Un cas lisible a la main : le gradient d'amont est numerote, on doit retrouver son centre."""
+    x = BasicTensor(np.zeros((2, 3)), requires_grad=True)
+    sortie = x.zero_pad2D((1, 2))  # (4, 7)
+    poids = np.arange(28, dtype=np.float32).reshape(4, 7)
+    (sortie * BasicTensor(poids)).sum().backward()
+    assert np.array_equal(x.grad, poids[1:3, 2:5])
+
+
+def test_zero_pad2D_puis_conv_gradcheck():
+    """Le padding compose avec cross_corr2d : c'est exactement ce que fera Conv2D."""
+    rng = np.random.default_rng(2)
+    with default_dtype(np.float64):
+        x = BasicTensor(rng.standard_normal((2, 2, 6, 5)), requires_grad=True)
+        k = BasicTensor(rng.standard_normal((3, 2, 3, 3)), requires_grad=True)
+        b = BasicTensor(rng.standard_normal(3), requires_grad=True)
+        f = lambda x, k, b: x.zero_pad2D((1, 2)).cross_corr2d(k, (1, 1), (1, 1), b)
+        poids = BasicTensor(rng.standard_normal(f(x, k, b).shape))
+        gradcheck(lambda x, k, b: (f(x, k, b) * poids).sum(), [x, k, b], eps=1e-6, atol=1e-6, rtol=1e-5)
+
+
+def test_zero_pad2D_sous_no_grad():
+    x = BasicTensor(np.ones((3, 3)), requires_grad=True)
+    with no_grad():
+        sortie = x.zero_pad2D(1)
+    assert not sortie.requires_grad
+
+
+def test_zero_pad2D_garde_le_dtype():
+    assert BasicTensor(np.zeros((1, 1, 4, 4))).zero_pad2D(2).dtype == np.float32
+
+
+@pytest.mark.parametrize("padding, erreur", [
+    (-1, ValueError),
+    ((1, -1), ValueError),
+    ((1, 1, 1), ValueError),
+    (1.5, TypeError),
+    ([1, 1], TypeError),
+])
+def test_zero_pad2D_refuse_les_paddings_invalides(padding, erreur):
+    with pytest.raises(erreur):
+        BasicTensor(np.zeros((4, 4))).zero_pad2D(padding)
+
+
+@pytest.mark.parametrize("shape, padding", CAS_PAD)
+def test_zero_pad2D_comme_pytorch(shape, padding):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(3)
+    x0 = rng.standard_normal(shape).astype(np.float32)
+    p_h, p_w = (padding, padding) if isinstance(padding, int) else padding
+
+    x = BasicTensor(x0, requires_grad=True)
+    tx = torch.tensor(x0, requires_grad=True)
+    sortie = x.zero_pad2D(padding)
+    t_sortie = torch.nn.functional.pad(tx, (p_w, p_w, p_h, p_h))  # PyTorch : dernier axe d'abord
+    assert np.array_equal(sortie.data, t_sortie.detach().numpy())
+
+    poids = rng.standard_normal(sortie.shape).astype(np.float32)
+    (sortie * BasicTensor(poids)).sum().backward()
+    (t_sortie * torch.tensor(poids)).sum().backward()
+    assert np.allclose(x.grad, tx.grad.numpy())
+
+
+# ---------------------------------------------------------------------------
+# max_pool2d
+# ---------------------------------------------------------------------------
+
+def _max_pool_fenetre_par_fenetre(x0, kernel, stride, dilation):
+    """
+    La reference : une double boucle sur les fenetres, chacune decoupee a la main.
+    Renvoie la sortie et, pour chaque sortie, la position (ligne, colonne) du max dans l'image.
+    """
+    (k_h, k_w), (s_h, s_w), (d_h, d_w) = kernel, stride, dilation
+    h_out = (x0.shape[-2] - d_h * (k_h - 1) - 1) // s_h + 1
+    w_out = (x0.shape[-1] - d_w * (k_w - 1) - 1) // s_w + 1
+    sortie = np.zeros(x0.shape[:-2] + (h_out, w_out))
+    position = np.zeros(x0.shape[:-2] + (h_out, w_out, 2), dtype=int)
+    for i in range(h_out):
+        for j in range(w_out):
+            lignes = i * s_h + d_h * np.arange(k_h)
+            colonnes = j * s_w + d_w * np.arange(k_w)
+            fenetre = x0[..., lignes[:, None], colonnes[None, :]].reshape(x0.shape[:-2] + (-1,))
+            sortie[..., i, j] = fenetre.max(axis=-1)
+            k = fenetre.argmax(axis=-1)
+            position[..., i, j, 0] = lignes[k // k_w]
+            position[..., i, j, 1] = colonnes[k % k_w]
+    return sortie, position
+
+
+# (shape de l'entree, noyau, stride, dilatation)
+CAS_POOL = [
+    ((2, 3, 8, 8), (2, 2), (2, 2), (1, 1)),     # le cas classique : 8 x 8 -> 4 x 4
+    ((2, 3, 7, 9), (2, 2), (2, 2), (1, 1)),     # tailles impaires : la derniere ligne / colonne est rognee
+    ((1, 2, 9, 12), (3, 2), (3, 2), (1, 1)),    # noyau rectangulaire
+    ((2, 2, 9, 9), (3, 3), (2, 2), (1, 1)),     # fenetres qui se chevauchent
+    ((1, 2, 10, 11), (2, 3), (1, 2), (2, 1)),   # dilatation
+    ((3, 6, 6), (2, 2), (2, 2), (1, 1)),        # une image seule (C, H, W), sans batch
+]
+
+
+@pytest.mark.parametrize("shape, kernel, stride, dilation", CAS_POOL)
+def test_max_pool2d_comme_la_boucle_sur_les_fenetres(shape, kernel, stride, dilation):
+    x0 = np.random.default_rng(0).standard_normal(shape)
+    attendu, _ = _max_pool_fenetre_par_fenetre(x0, kernel, stride, dilation)
+    sortie = BasicTensor(x0).max_pool2d(kernel, stride, dilation)
+    assert sortie.shape == attendu.shape
+    assert np.allclose(sortie.data, attendu)
+
+
+def test_max_pool2d_comme_le_reshape_quand_les_fenetres_ne_se_chevauchent_pas():
+    """Le cas k = s : l'image se decoupe en blocs, un reshape suffit."""
+    x0 = np.random.default_rng(1).standard_normal((2, 3, 8, 6))
+    attendu = x0.reshape(2, 3, 4, 2, 3, 2).max(axis=(3, 5))
+    assert np.allclose(BasicTensor(x0).max_pool2d((2, 2)).data, attendu)
+
+
+def test_max_pool2d_stride_par_defaut_egal_au_noyau():
+    x = BasicTensor(np.zeros((1, 1, 9, 9)))
+    assert x.max_pool2d((3, 3)).shape == (1, 1, 3, 3)
+
+
+@pytest.mark.parametrize("shape, kernel, stride, dilation", CAS_POOL)
+def test_max_pool2d_le_gradient_va_au_max_de_chaque_fenetre(shape, kernel, stride, dilation):
+    """
+    Chaque sortie renvoie son gradient d'amont au pixel qui a gagne, et a lui seul.
+    Quand les fenetres se chevauchent, un pixel qui gagne deux fois recoit les deux.
+    """
+    rng = np.random.default_rng(2)
+    x0 = rng.standard_normal(shape)
+    _, position = _max_pool_fenetre_par_fenetre(x0, kernel, stride, dilation)
+
+    x = BasicTensor(x0, requires_grad=True)
+    sortie = x.max_pool2d(kernel, stride, dilation)
+    poids = rng.standard_normal(sortie.shape)
+    (sortie * BasicTensor(poids)).sum().backward()
+
+    attendu = np.zeros(shape)
+    for idx in np.ndindex(sortie.shape):
+        ligne, colonne = position[idx]
+        attendu[idx[:-2] + (ligne, colonne)] += poids[idx]
+    assert np.allclose(x.grad, attendu, atol=1e-6)
+
+
+@pytest.mark.parametrize("shape, kernel, stride, dilation", CAS_POOL[:5])
+def test_max_pool2d_gradcheck(shape, kernel, stride, dilation):
+    rng = np.random.default_rng(3)
+    with default_dtype(np.float64):
+        x = BasicTensor(rng.standard_normal(shape), requires_grad=True)
+        poids = BasicTensor(rng.standard_normal(x.max_pool2d(kernel, stride, dilation).shape))
+        gradcheck(lambda x: (x.max_pool2d(kernel, stride, dilation) * poids).sum(), [x],
+                  eps=1e-6, atol=1e-6, rtol=1e-5)
+
+
+def test_max_pool2d_egalites_le_gradient_n_est_pas_duplique():
+    """
+    Apres une ReLU, des fenetres entieres valent 0 : tout est a egalite.
+    Chaque sortie doit quand meme renvoyer son gradient une seule fois, pas une fois par case.
+    """
+    x = BasicTensor(np.zeros((2, 3, 8, 8)), requires_grad=True)
+    sortie = x.max_pool2d((2, 2))
+    sortie.sum().backward()
+    assert x.grad.sum() == sortie.data.size                       # 2 * 3 * 4 * 4, pas 4 fois plus
+    assert np.all(x.grad.reshape(2, 3, 4, 2, 4, 2).sum(axis=(3, 5)) == 1)   # un 1 par fenetre
+
+
+def test_max_pool2d_garde_le_dtype():
+    assert BasicTensor(np.zeros((1, 1, 4, 4))).max_pool2d((2, 2)).dtype == np.float32
+
+
+@pytest.mark.parametrize("shape, kernel, stride, dilation", CAS_POOL)
+def test_max_pool2d_comme_pytorch(shape, kernel, stride, dilation):
+    """Valeurs aleatoires continues : pas d'egalite, donc le meme pixel gagne des deux cotes."""
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(4)
+    x0 = rng.standard_normal(shape).astype(np.float32)
+    x, tx = BasicTensor(x0, requires_grad=True), torch.tensor(x0, requires_grad=True)
+
+    sortie = x.max_pool2d(kernel, stride, dilation)
+    t_sortie = torch.nn.functional.max_pool2d(tx, kernel, stride, dilation=dilation)
+    assert sortie.shape == tuple(t_sortie.shape)
+    assert np.allclose(sortie.data, t_sortie.detach().numpy())
+
+    poids = rng.standard_normal(sortie.shape).astype(np.float32)
+    (sortie * BasicTensor(poids)).sum().backward()
+    (t_sortie * torch.tensor(poids)).sum().backward()
+    assert np.allclose(x.grad, tx.grad.numpy(), atol=1e-6)
+
+# ---------------------------------------------------------------------------
+# backward : liberation du graphe et retain_graph
+# ---------------------------------------------------------------------------
+
+def _graphe_avec_un_intermediaire():
+    """x -> h = relu(x * 2) -> loss = h.sum(). Renvoie x, la loss et une reference faible vers h."""
+    x = BasicTensor(np.random.default_rng(0).standard_normal((50, 50)), requires_grad=True)
+    h = (x * 2).relu()
+    loss = h.sum()
+    return x, loss, weakref.ref(h)
+
+def test_backward_libere_le_graphe_sans_ramasse_miettes():
+    """
+    Le bug du CNN : out._backward utilise out, et out garde _backward -> un cycle.
+    Le graphe n'etait libere que par le ramasse-miettes des cycles, trop rarement : la RAM se remplissait.
+    Ramasse-miettes coupe : h doit disparaitre des que la loss n'est plus utilisee.
+    """
+    gc.collect()
+    gc.disable()
+    try:
+        x, loss, h_faible = _graphe_avec_un_intermediaire()
+        loss.backward()
+        del loss
+        assert h_faible() is None, "le tenseur intermediaire est encore en memoire : le graphe n'est pas libere"
+        assert x.grad is not None  # le gradient, lui, est bien la
+    finally:
+        gc.enable()
+
+def test_backward_le_gradient_est_le_meme_avec_ou_sans_retain_graph():
+    x1, loss1, _ = _graphe_avec_un_intermediaire()
+    x2, loss2, _ = _graphe_avec_un_intermediaire()
+    loss1.backward()
+    loss2.backward(retain_graph=True)
+    assert np.array_equal(x1.grad, x2.grad)
+
+def test_backward_retain_graph_permet_un_deuxieme_backward():
+    """Graphe garde : le deuxieme backward repasse partout, les gradients s'accumulent (x2)."""
+    x, loss, _ = _graphe_avec_un_intermediaire()
+    loss.backward(retain_graph=True)
+    premier = x.grad.copy()
+    loss.backward()
+    assert np.allclose(x.grad, 2 * premier)
+
+def test_backward_retain_graph_garde_l_intermediaire():
+    gc.collect()
+    gc.disable()
+    try:
+        x, loss, h_faible = _graphe_avec_un_intermediaire()
+        loss.backward(retain_graph=True)
+        assert h_faible() is not None
+    finally:
+        gc.enable()
+
+def test_backward_les_feuilles_restent_utilisables():
+    """Liberer le graphe ne doit pas toucher aux parametres : on peut refaire un forward et un backward."""
+    w = BasicTensor(np.ones(3), requires_grad=True)
+    for _ in range(3):
+        w.zero_grad()
+        (w * w).sum().backward()
+        assert np.allclose(w.grad, 2 * w.data)

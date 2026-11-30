@@ -12,7 +12,7 @@ import numpy as np
 from src.s01_module_and_init.module import BasicParameter
 from src.s00_autograd_and_tensors.autograd import BasicTensor, no_grad
 from src.s01_module_and_init.init import Init
-from src.s01_module_and_init.layers import Sequential, Flatten, Normalize, Linear, ReLU
+from src.s01_module_and_init.layers import Sequential, Flatten, Normalize, Linear, ReLU, Unsqueeze, Conv2D, MaxPool2D
 from src.s01_module_and_init.module import BasicModule
 from src.s02_optimizer.optimizer import SGD, MomentumGradient, AdamW, AdEMAMix, Optimizer
 from src.s03_mnist.donnees import charger_mnist
@@ -26,7 +26,7 @@ VALIDATION_PROP = 0.1
 
 EPOCHS = 9
 BATCH_SIZE = 128
-NB_SEEDS = 5
+NB_SEEDS = 1
 
 DEFAULT_SEED = 0
 
@@ -127,6 +127,20 @@ def mlp_huge(moyenne, ecart_type, rng):
         Linear(784, 1024, rng=rng),
         ReLU(),
         Linear(1024, 10, rng=rng, init=Init.lecun_),
+    )
+
+def CNN_classique(moyenne, ecart_type,rng):
+    return Sequential(
+        Normalize(moyenne, ecart_type),
+        Unsqueeze(1),                                                               # (B, 28, 28) -> (B, 1, 28, 28)
+        Conv2D(1, 8, 3, padding_size=1, rng=rng),        # -> (B, 8, 28, 28)
+        ReLU(),
+        MaxPool2D(),                                                                # -> (B, 8, 14, 14)
+        Conv2D(8, 16, 3, padding_size=1, rng=rng),       # -> (B, 16, 14, 14)
+        ReLU(),
+        MaxPool2D(),                                                                # -> (B, 16, 7, 7)
+        Flatten(),                                                                  # -> (B, 784)
+        Linear(16 * 7 * 7, 10, rng=rng, init=Init.lecun_),               # -> (B, 10)
     )
 
 # ---------------------------------------------------------------------------
@@ -254,17 +268,18 @@ def meilleure_epoch(historique: list[dict]) -> dict:
 # -----------------------------------------------------------------------
 
 MODELES = {
-    "lineaire": lineaire,
-    "mlp 256": mlp_256,
+    #"lineaire": lineaire,
+    #"mlp 256": mlp_256,
     #"mlp 512-256": mlp_512_256,
     #"mlp botteneck" : mlp_bottleneck,
     #"mlp huge" : mlp_huge,
+    "CNN" : CNN_classique,
 }
 
 # (params, pas_total) -> optimiseur
 OPTIMISEURS = {
     #"SGD lr 0.1": lambda p, t: SGD(p, learning_rate=0.1),
-    "Momentum 0.9 lr 0.01": lambda p, t: MomentumGradient(p, learning_rate=0.01, momentum=0.9),
+    #"Momentum 0.9 lr 0.01": lambda p, t: MomentumGradient(p, learning_rate=0.01, momentum=0.9),
     "AdamW lr 1e-3": lambda p, t: AdamW(p, learning_rate=1e-3),
     # lr reduit pour compenser alpha, et schedulers sur l'entrainement
     "AdEMAMix lr 2e-4": lambda p, t: AdEMAMix(p,learning_rate=2e-4,alpha=8.0,t_alpha=t, t_beta=t),
