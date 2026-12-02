@@ -1930,13 +1930,14 @@ CAS_CONV = [
 
 @pytest.mark.parametrize("shape_x, shape_k, stride, dilation", CAS_CONV)
 @pytest.mark.parametrize("avec_biais", [True, False])
-def test_cross_corr2d_comme_la_version_naive(shape_x, shape_k, stride, dilation, avec_biais):
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_comme_la_version_naive(shape_x, shape_k, stride, dilation, avec_biais, methode):
     rng = np.random.default_rng(0)
     with default_dtype(np.float64):
         x0, k0 = rng.standard_normal(shape_x), rng.standard_normal(shape_k)
         b0 = rng.standard_normal(shape_k[0]) if avec_biais else None
 
-        sortie = BasicTensor(x0).cross_corr2d(BasicTensor(k0), stride, dilation,
+        sortie = methode(BasicTensor(x0),BasicTensor(k0), stride, dilation,
                                               BasicTensor(b0) if avec_biais else None)
         attendu = _conv_par_la_version_naive(x0, k0, b0, stride, dilation)
 
@@ -1945,21 +1946,22 @@ def test_cross_corr2d_comme_la_version_naive(shape_x, shape_k, stride, dilation,
 
 
 @pytest.mark.parametrize("shape_x, shape_k, stride, dilation", CAS_CONV[:5])
-def test_cross_corr2d_gradcheck(shape_x, shape_k, stride, dilation):
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_gradcheck(shape_x, shape_k, stride, dilation, methode):
     """Les gradients de l'entree, du noyau et du biais, par differences finies."""
     rng = np.random.default_rng(1)
     with default_dtype(np.float64):
         x = BasicTensor(rng.standard_normal(shape_x), requires_grad=True)
         k = BasicTensor(rng.standard_normal(shape_k), requires_grad=True)
         b = BasicTensor(rng.standard_normal(shape_k[0]), requires_grad=True)
-        sortie_shape = x.cross_corr2d(k, stride, dilation, b).shape
+        sortie_shape = methode(x, k, stride, dilation, b).shape
         poids = BasicTensor(rng.standard_normal(sortie_shape))
 
-        gradcheck(lambda x, k, b: (x.cross_corr2d(k, stride, dilation, b) * poids).sum(),
+        gradcheck(lambda x, k, b: (methode(x, k, stride, dilation, b) * poids).sum(),
                   [x, k, b], eps=1e-6, atol=1e-6, rtol=1e-5)
 
-
-def test_cross_corr2d_equivariance_par_translation():
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_equivariance_par_translation(methode):
     """
     Decale l'image d'un pixel decale la sortie d'un pixel, avec les memes valeurs
     (a l'interieur, loin des bords)
@@ -1969,31 +1971,33 @@ def test_cross_corr2d_equivariance_par_translation():
     k = BasicTensor(rng.standard_normal((3, 2, 3, 3)))
     decale = np.roll(x, shift=(1, 2), axis=(2, 3))       # 1 pixel vers le bas, 2 vers la droite
 
-    y = BasicTensor(x).cross_corr2d(k, (1, 1), (1, 1), None).data
-    y_decale = BasicTensor(decale).cross_corr2d(k, (1, 1), (1, 1), None).data
+    y = methode(BasicTensor(x), k, (1, 1), (1, 1), None).data
+    y_decale = methode(BasicTensor(decale), k, (1, 1), (1, 1), None).data
 
     # On ignore la bordure que np.roll a fait "reboucler"
     assert np.allclose(y_decale[..., 1:, 2:], y[..., :-1, :-2], atol=1e-5)
 
-
-def test_cross_corr2d_noyau_nul_donne_le_biais():
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_noyau_nul_donne_le_biais(methode):
     x = BasicTensor(np.random.default_rng(4).standard_normal((2, 3, 6, 6)))
     k = BasicTensor(np.zeros((4, 3, 3, 3)))
     b = BasicTensor(np.array([1.0, -2.0, 3.0, 0.5]))
-    sortie = x.cross_corr2d(k, (1, 1), (1, 1), b)
+    sortie = methode(x, k, (1, 1), (1, 1), b)
     assert sortie.shape == (2, 4, 4, 4)
     assert np.allclose(sortie.data, b.data[None, :, None, None])
 
-
-def test_cross_corr2d_garde_le_float32():
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_garde_le_float32(methode):
     x = BasicTensor(np.zeros((1, 1, 8, 8)))
     k = BasicTensor(np.zeros((2, 1, 3, 3)))
     b = BasicTensor(np.zeros(2))
-    assert x.cross_corr2d(k, (1, 1), (1, 1), b).dtype == np.float32
+
+    assert methode(x, k, (1, 1), (1, 1), b).dtype == np.float32
 
 
 @pytest.mark.parametrize("shape_x, shape_k, stride, dilation", CAS_CONV)
-def test_cross_corr2d_comme_pytorch(shape_x, shape_k, stride, dilation):
+@pytest.mark.parametrize("methode", [BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused])
+def test_cross_corr2d_comme_pytorch(shape_x, shape_k, stride, dilation, methode):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(5)
     x0 = rng.standard_normal(shape_x).astype(np.float32)
@@ -2003,7 +2007,7 @@ def test_cross_corr2d_comme_pytorch(shape_x, shape_k, stride, dilation):
     x, k, b = (BasicTensor(a, requires_grad=True) for a in (x0, k0, b0))
     tx, tk, tb = (torch.tensor(a, requires_grad=True) for a in (x0, k0, b0))
 
-    sortie = x.cross_corr2d(k, stride, dilation, b)
+    sortie = methode(x,k, stride, dilation, b)
     t_sortie = torch.nn.functional.conv2d(tx, tk, tb, stride=stride, dilation=dilation)
     assert sortie.shape == tuple(t_sortie.shape)
     assert np.allclose(sortie.data, t_sortie.detach().numpy(), atol=1e-4)
@@ -2014,6 +2018,74 @@ def test_cross_corr2d_comme_pytorch(shape_x, shape_k, stride, dilation):
     assert np.allclose(x.grad, tx.grad.numpy(), atol=1e-4)
     assert np.allclose(k.grad, tk.grad.numpy(), atol=1e-4)
     assert np.allclose(b.grad, tb.grad.numpy(), atol=1e-4)
+
+
+def test_cross_corr2d_fused_comme_cross_corr2d():
+    """Les deux versions donnent exactement la meme chose : sortie et trois gradients."""
+    rng = np.random.default_rng(10)
+    x0, k0, b0 = rng.standard_normal((2, 3, 9, 8)), rng.standard_normal((4, 3, 3, 2)), rng.standard_normal(4)
+    resultats = []
+    with default_dtype(np.float64):
+        for methode in (BasicTensor.cross_corr2d, BasicTensor.cross_corr2d_fused):
+            x, k, b = (BasicTensor(a, requires_grad=True) for a in (x0, k0, b0))
+            sortie = methode(x, k, (2, 1), (1, 2), b)
+            (sortie * BasicTensor(np.arange(sortie.data.size).reshape(sortie.shape) % 7)).sum().backward()
+            resultats.append((sortie.data, x.grad, k.grad, b.grad))
+    for a, b in zip(*resultats):
+        assert np.allclose(a, b)
+
+
+def test_cross_corr2d_fused_accumule_les_gradients():
+    """
+    x utilise par deux convolutions : son gradient est la somme des deux.
+    Attrape un backward qui ferait self.grad = ... au lieu de _accumulate.
+    """
+    rng = np.random.default_rng(11)
+    with default_dtype(np.float64):
+        x = BasicTensor(rng.standard_normal((2, 2, 6, 6)), requires_grad=True)
+        k = BasicTensor(rng.standard_normal((3, 2, 3, 3)), requires_grad=True)
+
+        x.cross_corr2d_fused(k, (1, 1), (1, 1), None).sum().backward()
+        une_fois_x, une_fois_k = x.grad.copy(), k.grad.copy()
+
+        x.zero_grad(), k.zero_grad()
+        (x.cross_corr2d_fused(k, (1, 1), (1, 1), None) + x.cross_corr2d_fused(k, (1, 1), (1, 1), None)).sum().backward()
+        assert np.allclose(x.grad, 2 * une_fois_x)
+        assert np.allclose(k.grad, 2 * une_fois_k)
+
+
+def test_cross_corr2d_fused_seule_l_image_demande_un_gradient():
+    """Un noyau fige (pas de requires_grad) : pas d'erreur, et il ne recoit rien."""
+    rng = np.random.default_rng(12)
+    x = BasicTensor(rng.standard_normal((1, 2, 5, 5)), requires_grad=True)
+    k = BasicTensor(rng.standard_normal((3, 2, 3, 3)))
+    b = BasicTensor(rng.standard_normal(3))
+    x.cross_corr2d_fused(k, (1, 1), (1, 1), b).sum().backward()
+    assert x.grad is not None and x.grad.shape == x.shape
+    assert k.grad is None and b.grad is None
+
+
+def test_cross_corr2d_fused_sous_no_grad():
+    x = BasicTensor(np.ones((1, 1, 5, 5)), requires_grad=True)
+    k = BasicTensor(np.ones((1, 1, 3, 3)), requires_grad=True)
+    with no_grad():
+        sortie = x.cross_corr2d_fused(k, (1, 1), (1, 1), None)
+    assert not sortie.requires_grad
+
+
+def test_cross_corr2d_fused_ne_modifie_pas_les_entrees():
+    rng = np.random.default_rng(13)
+    x0, k0 = rng.standard_normal((2, 2, 6, 6)), rng.standard_normal((3, 2, 3, 3))
+    x, k = BasicTensor(x0.copy(), requires_grad=True), BasicTensor(k0.copy(), requires_grad=True)
+    x.cross_corr2d_fused(k, (1, 1), (1, 1), None).sum().backward()
+    assert np.array_equal(x.data, x0.astype(x.dtype)) and np.array_equal(k.data, k0.astype(k.dtype))
+
+
+def test_cross_corr2d_fused_refuse_un_mauvais_nombre_de_canaux():
+    x = BasicTensor(np.zeros((1, 3, 6, 6)))
+    k = BasicTensor(np.zeros((2, 1, 3, 3)))
+    with pytest.raises(ValueError):
+        x.cross_corr2d_fused(k, (1, 1), (1, 1), None)
 
 
 # ---------------------------------------------------------------------------
@@ -2298,3 +2370,7 @@ def test_backward_les_feuilles_restent_utilisables():
         w.zero_grad()
         (w * w).sum().backward()
         assert np.allclose(w.grad, 2 * w.data)
+
+
+
+

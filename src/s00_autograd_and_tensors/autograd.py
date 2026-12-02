@@ -707,6 +707,165 @@ class BasicTensor:
 
         return out
 
+    def cross_corr2d_im2col(self,
+               kernel: BasicTensor,
+               stride,
+               dilation,
+               biais):
+        """
+        Fait la cross correlation via la méthode im2col, plus rapide d'environ 20% mais K fois plus de mémoire
+
+        :param kernel:
+            les kernel a appliquer, de format (C_out, C_in, kernel_height, kernel_width)
+            C_out sont les channel de sortie (l'image de sortie a C_out layer)
+            C_in sont les channel d'entré (on a un filtre par layer de l'image d'entrée)
+        :param stride:
+            le nombre de case à sauter dans chaque direction d'image au format (hauteur, largeur)
+        :param dilation:
+            espace entre les point du kernel, de shape (hauteur, largeur)
+        :param biais:
+            biais a appliquer a chaque channel, format (C_out)
+        :return:
+            BasicTensor de shape (Batch, C_out, h_out, w_out)
+        """
+
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_h = kernel.shape[-2]
+        k_w = kernel.shape[-1]
+
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        # Kernel (C_out, C_in, kernel_height, kernel_width) -> (C_out, C_in * kernel_height * kernel_width)
+        # En notant K = k_h * k_w ca donne (C_out, C_in * K)
+        k = kernel.flatten(start_axis = 1)
+
+
+        # image (B, C, H, W) -> ([K, [B, C, h_out, w_out]])
+        data = (self[...,
+                    u * dilation[0]: u * dilation[0] + stride[0] * (h_out - 1) + 1: stride[0],
+                    v * dilation[1]: v * dilation[1] + stride[1] * (w_out - 1) + 1: stride[1],]
+                   for u in range(0, k_h) for v in range(0, k_w)
+                )
+
+        stacked = BasicTensor.stack(data, axis = -1) # converti en un tensor (B, C, h_out, w_out, K)
+        stacked = stacked.transpose((0, 2, 3, 1, 4)) # passage en (B, h_out, w_out, C, K)
+        flat = stacked.flatten(start_axis = 3) # Devient (B, w_out, h_out, C*K)
+
+        # (B, w_out, h_out, C_in*K) @ (C_out, C_in * K).T ->  donne (B, h_out, w_out, C_out)
+        out = flat @ k.T
+
+        if biais is not None:
+            out = out + biais # ajout du biais
+
+        return out.transpose((0, 3, 1, 2)) # passage vers (B, C_out, h_out, w_out)
+
+    def cross_corr2d_fused(self,
+                           kernel: BasicTensor,
+                           stride,
+                           dilation,
+                           biais : BasicTensor | None):
+        """
+        cross correlation 2D fait avec forward et backward entièrement en numpy sans créer
+        de noeud intermediaire dans le DAG de l'autograd
+
+        Beaucoup plus rapide que cross_corr2d 'classique' et plus rapide que cross_corr2d_im2col.
+        Demande K fois la mémoire de cross_corr2d.
+        """
+        x = self.data  # (B, C_in, H, W)
+        w = kernel.data  # (C_out, C_in, k_h, k_w)
+
+        B, c_in, h_in, w_in = x.shape
+
+        c_out, kc_in,k_h, k_w = w.shape
+
+        if kc_in != c_in:
+            raise ValueError("Kernel shape[1] doesn't match input shape[1]")
+
+        K = k_h * k_w
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        def tranche(u, v):
+            """index de la zone couverte par la case (u, v) du noyau sur les 2 derniers axes."""
+            return (...,
+                    slice(u * dilation[0], u * dilation[0] + stride[0] * (h_out - 1) + 1, stride[0]),
+                    slice(v * dilation[1], v * dilation[1] + stride[1] * (w_out - 1) + 1, stride[1]))
+
+        # ---------- forward ----------
+        cols = np.empty((B, h_out, w_out, c_in, K), dtype = x.dtype)
+
+        # Slice de l'image pour chaque elem du kernel
+        for u in range(0, k_h):
+            for v in range(0, k_w):
+                # On récup la tranche (B, C_in, h_out, w_out), qu'on transforme en (B, h_out, w_out, C_in)
+                # et on la met a l'index de la case du Kernel : (B, h_out, w_out, C_in, K)
+                cols[..., u * k_w + v ] = x[tranche(u, v)].transpose(0, 2, 3, 1)
+
+        # kernel applatit (C_out, C_in, k_h, k_w) -> (C_out, c_in * K) on applatit
+        w_plat = w.reshape((c_out,c_in * K))
+
+        # (B, h_out, w_out, C_in, K) -> (B, h_out, w_out, C_in·K) on applatit aussi
+        cols_plat = cols.reshape((B, h_out, w_out, c_in * K))
+
+        data = cols_plat @ w_plat.T # renvoit (B, h_out, w_out, c_out)
+
+        # Ajout du biais
+        if biais is not None:
+            data += biais.data
+
+        # passage en (B, c_out, h_out, w_out) pour la sortie
+        data = data.transpose((0,3,1,2))
+
+        out = BasicTensor._from_op(data)
+
+        # ----------- backward ------------
+
+        parents = [t for t in (self, kernel, biais) if t is not None]
+        if BasicTensor._needs_grad(*parents):
+            out.requires_grad = True
+            out.parents = parents
+
+            def _backward():
+                g = out.grad.transpose((0, 2, 3, 1)) # inverse du dernier transpose
+
+                # === Recup du biais, on somme tout sauf le dernier axe (C_out,) car on a un biais/channel
+                g_biais = np.sum(g, axis = tuple(range(g.ndim - 1)))
+
+                # === Recup du Kernel
+                g_plat = g.reshape(B*h_out*w_out, c_out)
+                backw_cols_plat = cols_plat.reshape(B*h_out*w_out, c_in * K)
+
+                # g viens de cols_plat @ w_plat.T -> pour recup kernel on fait grad.T @ backw_cols_plat
+                backw_w = g_plat.T @ backw_cols_plat
+                backw_w = backw_w.reshape(w.shape) # on revient a la shape du kernel de base (C_out, C_in, k_h, k_w)
+
+                # === Recup de l'image
+                # g viens de cols_plat @ w_plat.T => cols -> g @ w_plat
+                g_cols = g @ w_plat # les slices (B, h_out, w_out, C_in * K)
+                g_cols = g_cols.reshape((B, h_out, w_out, c_in, K))
+
+                # inverse de la Slice
+                g_x = np.zeros_like(x)
+                for u in range(0, k_h):
+                    for v in range(0, k_w):
+                        # la 'tranche' entière de l'image devient la col du gradient
+                        g_x[tranche(u,v)] += g_cols[..., u * k_w + v].transpose((0, 3, 1, 2))
+
+                # === distrib vers les parents
+                self._accumulate(g_x)
+                kernel._accumulate(backw_w)
+
+                if biais is not None:
+                    biais._accumulate(g_biais)
+
+            out._backward = _backward
+
+        return out
+
+
     def max_pool2d(self,
                      kernel:tuple = (2, 2),
                      stride = None,

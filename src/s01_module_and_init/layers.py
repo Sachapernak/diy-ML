@@ -209,7 +209,7 @@ class Conv2D(BasicModule):
 
         if x.shape[1] != self.in_channel:
             raise ValueError(f"Expected {self.in_channel} input but got {x.shape[1]}.")
-        return x.cross_corr2d(self.weight, self.stride, self.dilation, self.bias)
+        return x.cross_corr2d_fused(self.weight, self.stride, self.dilation, self.bias)
 
 
 class Unsqueeze(BasicModule):
