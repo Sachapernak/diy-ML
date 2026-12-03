@@ -6,9 +6,9 @@
 | 01 | Module, Linear, init                          | Des modèles avec des paramètres à entraîner                 | FINI   |
 | 02 | SGD → momentum → Adam + boucle d'entraînement | Entraîner pour de vrai, premier jalon : XOR qui converge    | FINI       |
 | 03 | MLP sur MNIST                                 | NN de base                                                  | FINI       |
+| 3.5 | CNN basique                                   | Autre type de NN (branche latérale, pas requis pour le GPT) | En cours   |
 | 04 | Embedding + bigramme char-level               | Comprendre du texte                                         | -          |
 | 05 | MLP sur fenêtre de N tokens                   | Fenêtre de contexte                                         | -          |
-| 06 | CNN basique                                   | Autre type de NN (branche latérale, pas requis pour le GPT) | En cours   |
 | 07 | Attention 1 tête + masque causal              | Base des Transformers                                       | -          |
 | 08 | Bloc complet (multi-head, LN, résiduelles)    | Morceau de transformer                                      | -          |
 | 09 | Positions (apprises → RoPE)                   | Encodage de l'ordre des tokens                              | -          |
@@ -33,8 +33,9 @@
 - [x] `stack`, avec un backward qui redistribue le gradient
 - [x] `@` avec des vecteurs 1-D (backward corrigé)
 - [x] `zero_pad2D`, `max_pool2d`
-- [x] `backward()` libère le graphe (cycle `out`, `_backward`), option `retain_graph`
-- [x] Gradient des noeuds intermédiaires remis à zéro avant chaque backward -> gain de ram enorme
+- [x] `cross_corr2d_fused` : im2col en forward, col2im en backward écrit "à la main", en NumPy (plus rapide)
+- [x] `backward()` libère le graphe (cycle `out`, `_backward`), option `retain_graph` -> gain de ram enorme
+- [x] Gradient des noeuds intermédiaires remis à zéro avant chaque backward -> un double backward marche
 - [x] Pleins de tests
 
 ### Optionnel a faire
@@ -63,6 +64,8 @@
 - [x] Verification des neurones cachés pour voir pourquoi ça échoue parfois (On a des ReLU mortes ou toujours actives -> le réseau devient linéaire)
 - [x] AdamW vs Adam
 - [x] Tests de trajectoire vs PyTorch
+- [x] Schedulers de learning rate (`lr_scheduler.py`) : linéaire, cosinus, sequentiel, WSD
+- [x] `initial_lr` dans l'optimiseur, pour que plusieurs schedulers enchaînés partagent le même lr de base
 
 ## 03 · MLP sur MNIST   [OK]
 
@@ -79,8 +82,7 @@
 - [x] Tests du chargement et du pipeline vs PyTorch
 
 ### Plus tard
-- [ ] Scheduler du learning rate (cosinus, WSD) : avant le GPT
-- [ ] Sauvegarde et chargement des poids (dans `BasicModule`, avec les buffers)
+- [x] Scheduler du learning rate (cosinus, WSD)
 - [ ] Garder les poids de la meilleure époque, et tester ceux-là
 - [ ] K-fold cross validation, ou plusieurs graines de découpage
 - [ ] Un lr réglé par optimiseur avant de les comparer
@@ -99,44 +101,47 @@ Fait avant les étapes 04 et 05 car c'est la suite des MLP pour MNIST.
 ### Fait
 - [x] `ultra_naive_conv` : patchs découpés pixel par pixel, empilés avec `stack`, puis un `@`, simple mais super lent
 - [x] `cross_corr2d` : version "décaler et additionner", plusieurs canaux d'entrée et de sortie, biais, stride, dilatation
+- [x] `cross_corr2d_fused` : im2col + col2im écrit à la main avec une seule opération dans le graphe (46 ms → 14 ms sur une conv du CNN)
 - [x] `zero_pad2D` : backward = la tranche centrale du gradient
 - [x] Module `Conv2D` : poids `(C_out, C_in, kh, kw)`, biais, He (fan_in = C_in × kh × kw), padding, arguments validés
 - [x] `max_pool2d` générique (noyau, stride, dilatation) : les mêmes tranches que la conv, réduites avec `maximum`
 - [x] Modules `MaxPool2D` et `Unsqueeze`, `_to_tuple` partagé dans `BasicModule`
-- [x] Bug mémoire trouvé grâce au CNN : le graphe n'était libéré que par le ramasse-miettes (8 Go → 250 Mo une fois corrigé)
-- [x] Tests : version naive, gradcheck, équivariance, PyTorch, alignement du padding, gradient du pooling pixel par pixel, libération du graphe
-- [x] Premier CNN sur MNIST (9 098 paramètres, 1 graine) : 98,13 % avec AdamW, 98,25 % avec AdEMAMix
-
-### À tester
-- [ ] CNN sur 5 graines, AdamW et AdEMAMix, 9 époques, batch 128 : les mêmes conditions que le tableau du MLP
-- [ ] 15 époques, 1 graine, CNN **et** MLP 256 : où chacun plafonne
-- [ ] CNN plus large (32 puis 64 filtres) : atteint-il 99 % ?
-- [ ] Robustesse au décalage : décaler les images de validation de 0 à 4 pixels, courbe précision / décalage, MLP vs CNN, sans réentraîner
-- [ ] AdamW à lr 2e-4, pour séparer l'effet de l'optimiseur de celui du learning rate
-- [ ] (optionnel) Dernière couche initialisée à zéro : loss initiale = log(10)
-- [ ] Évaluation unique sur le test du meilleur CNN (vérifier que l'entraînement final utilise le CNN et pas `mlp_256` par défaut)
+- [x] `BatchNorm2D` : layer de normalisation
+- [x] Bug mémoire trouvé grâce au CNN : le graphe n'était libéré que par le garbage-collector (8 Go -> 250 Mo une fois corrigé)
+- [x] Bug de la BatchNorm : `n / n - 1` au lieu de `n / (n - 1)`, la variance glissante tombait à 0 (loss val à 150 000)
+- [x] Runs en parallèle dans `mlp_mnist.py` : un processus par seed (`--seeds`, `--epochs`, `--processus`)
+- [x] Tests : conv version naive, gradcheck, équivariance, PyTorch, alignement du padding, gradient du pooling pixel par pixel, libération du graphe, BatchNorm (train, eval, stats glissantes)
+- [x] CNN sur 5 seeds × 7 configurations (avec et sans scheduler) : 98,38 % (AdamW + WSD)
+- [x] CNN avec BatchNorm (16 → 32 filtres, 1 seed) : 98,70 % (AdamW + WSD), pic à 98,92 % (AdEMAMix + WSD)
+- [x] Compte-rendu des deux runs : `resultats_cnn_schedulers.md`
+- [x] Renommer `mlp_mnist.py` en `mnist.py`
 
 ### À faire
-- [ ] Compte-rendu des résultats : paramètres (7 850 / 9 098 / 203 530), vitesse, bug mémoire, loss initiale gonflée par le pooling
-- [ ] Sauvegarde et chargement des poids (dans `BasicModule`, avec les buffers)
-- [ ] Démo : choisir entre le MLP et le CNN, essayer des chiffres décalés
-- [ ] Renommer `mlp_mnist.py` en `mnist.py`
-- [ ] (optionnel) Conv rapide : im2col en forward, col2im en backward écrit à la main, testée contre `cross_corr2d`
+- [ ] Sauvegarde et chargement des poids (dans `BasicModule`, avec les buffers comme `running_mean`). Voire le modèle entier : architecture en JSON + un fichier de tensors ?
+- [ ] Démo : intégrer le CNN entraîné, avec un bouton pour passer du MLP au CNN
+- [ ] Démo : une option pour perturber le dessin (décalage, rotation, bruit) et voir le MLP qui marche plus
+- [ ] Augmentation de données (décalages +/- n pixels, petites rotations) 
+- [ ] Entraîner sur les 60 000 images, évaluer une seule fois sur les 10 000 du test
+- [ ] (optionnel) Robustesse au décalage mesurée : précision selon le décalage (0 à 4 pixels), MLP vs CNN, sans réentraîner
+- [ ] (optionnel) Weight decay plus fort ou dropout pour voir si ca influs sur le sur-apprentissage
+- [ ] (optionnel) AdamW + warmup/cosinus vs WSD, sur 5 seeds
+- [ ] (optionnel) Dernière couche initialisée à zéro pour avoir la loss initiale = log(10)
 - [ ] (optionnel) Version Toeplitz de la convolution, comme troisième test
+- [ ] (optionnel) CuPy pour calculer sur le GPU (un module "backend" qui choisit NumPy ou CuPy)
 
 ### Limites connues
-- Conv lente : ~60× plus lente que le MLP par batch (190 ms contre 3 ms) pour ~1,5× plus de calculs. Beaucoup de petites opérations, de grosses activations, et chaque tranche alloue un tableau pleine taille au backward.
-- Le max-pool gonfle les activations (×2,5 à ×3 par pooling) : loss initiale à 4,4 même avec LeCun sur la dernière couche
-- Pas de padding dans `MaxPool2D` (il faudrait padder avec −∞, pas avec des zéros)
-- Égalité dans une fenêtre de pooling : le gradient va à la dernière case (PyTorch : la première)
+- Conv lente sur CPU : ~25 s par epoch pour le petit CNN, ~130 s pour le CNN avec BatchNorm. Le parallélisme aide peu : les processus se partagent la bande passante mémoire.
+- Le max-pool gonfle les activations (x2,5 à x3 par pooling) : loss initiale à 4,4 même avec LeCun sur la dernière couche
+- Pas de padding dans `MaxPool2D` (il faudrait padder avec −inf, pas avec des zéros)
+- Égalité dans une fenêtre de pooling : le gradient va à la dernière case (alors que PyTorch c'est la première)
 - `cross_corr2d` attend une entrée à 4 axes `(B, C_in, H, W)` : `Unsqueeze(1)` pour les images MNIST
 - `argmax` renvoie les indices en float (à corriger)
+- Le `CosineScheduler` reste à `eta_min` après `total_iters` -> faire une version "cyclique" (comme pytorch)
 
 
-## Ménage 
-- [ ] `argmax` : enlever le `.astype(...)`
+## Ménage :(
 - [ ] `utils.py` : supprimer la méthode `batch_size` masquée par l'attribut
 - [ ] `interface.py` : la docstring dit encore `-m src.s03_mnist.dessin`
 - [ ] `mlp_mnist.py` : imports inutilisés, "régression linéaire" → "logistique"
 - [ ] `autograd_test.py` : trois tests en double (`one_hot`, `div_backward`, softmax grands logits)
-- [ ] Docstring de `backward()` : décrire la remise à zéro des intermédiaires
+- [ ] Docstring de `backward()` : décrire la remise à zéro

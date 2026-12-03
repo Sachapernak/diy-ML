@@ -26,9 +26,9 @@ standard quand le but devient d'aller plus loin plutôt que de passer son temps 
 | 01 | Module, Linear, initialisation             | Fini |
 | 02 | Optimiseurs et boucle d'entraînement       | Fini  |
 | 03 | MLP sur MNIST                              | Fini     |
+| 3.5 | CNN basique                                | En cours|
 | 04 | Embedding                                  | À faire  |
 | 05 | MLP sur fenêtre de N tokens                | À faire  |
-| 06 | CNN basique                                | En cours|
 | 07 | Attention une tête + masque causal         | À faire  |
 | 08 | Bloc complet (multi-head, LN, résiduelles) | À faire  |
 | 09 | Positions (apprises, puis RoPE)            | À faire  |
@@ -75,7 +75,7 @@ A comprendre plus profondément :
 - `parameters()` renvoie tous les paramètres du modèle, récursivement. Un poids partagé entre plusieurs modules n'est renvoyé qu'une fois.
 - `children()` et `apply()` parcourent l'arbre, avec la même déduplication pour un module enregistré à plusieurs endroits.
 - Accès par chemin : `get_submodule("bloc.fc1")`, `get_subparam("bloc.fc1.W")`.
-- `train()` / `eval()` propagent le mode à tous les sous-modules (utile pour le Dropout et la BatchNorm).
+- `train()` / `eval()` propagent le mode à tous les sous-modules (utile pour le Dropout et BatchNorm).
 - `zero_grad()` remet à zéro les gradients de tous les paramètres.
 - `monModule(x)` permet de faire directement `monModule.forward(x)`.
 
@@ -120,6 +120,16 @@ Une sous-classe de `BasicTensor`, avec `requires_grad=True` par défaut. Permet 
 - `AdamW` : Adam avec le weight decay découplé, appliqué directement aux poids plutôt qu'au gradient.
 - `AdEMAMix` : AdamW avec un second momentum, lent (m₂, β₃ = 0.999 ou 0.9999), ajouté à la mise à jour avec un poids α.
 
+### Les schedulers de learning rate
+
+`lr_scheduler.py` : adapte le learning rate comme `torch.optim.lr_scheduler`.
+
+- `LrScheduler` : Classe de base, `step()` met à jour le lr. Chaque scheduler qui en hérite doivent implémenter `get_lr()`.
+- `LinearScheduler` : lr qui grandit linéairement de `start_factor * lr` à `end_factor * lr` (warmup ou descente).
+- `CosineScheduler` : descente en demi-cosinus jusqu'à `eta_min`.
+- `SequentialScheduler` : enchaîne plusieurs schedulers (par exemple un warmup puis un cosinus).
+- `WSDScheduler` : warmup, stable, puis descente sur les derniers pas (avec linéaire, cosinus ou `1 − √t` comme option).
+
 ### XOR
 
 Le premier réseau entraîné de bout en bout avec le moteur : un MLP `2 → 8 → 1` en MSE, ou `2 → 8 → 2` en cross-entropy, entraîné jusqu'à ce que les 4 points soient bien classés.
@@ -147,6 +157,7 @@ Aucun optimiseur ne gagne vraiment : le problème est trop petit. En inspectant 
 - Pourquoi Adam a besoin d'une correction de biais : m et v démarrent à zéro, et v (avec `β₂ = 0.999`) est bien plus sous-estimé que m. Sans correction, le premier pas serait environ 3 fois trop grand.
 - Pourquoi Adam marche avec `lr = 1e-3` presque partout : le pas vaut environ `lr · m / √v`, de l'ordre de `lr` quelle que soit l'échelle des gradients.
 - Pourquoi AdamW : avec SGD, ajouter `wd · θ` au gradient revient exactement à rétrécir les poids. Avec Adam, ce terme est divisé par `√v`, et chaque paramètre est régularisé différemment selon l'historique de ses gradients.
+- Pourquoi un scheduler : un lr constant fait peut faire osciller le modèle autour du minimum en fin d'entraînement, un lr qui baisse lui permet de faire de petits ajustements. Le warmup évite d'avoir de trop grand grands pas au début.
 - Pourquoi AdEMAMix a deux moments : une seule moyenne exponentielle ne peut pas à la fois suivre les gradients récents et garder du poids sur des gradients vieux de milliers de pas. On a ducoup m_1 pour les gradients récents et m_2 pour les gradients plus ancients.
 
 ## Étape 03 : MLP sur MNIST
@@ -172,9 +183,9 @@ Sequential(Flatten(), Normalize(moyenne, ecart_type),
 
 ### Entraînement et comparaison
 
-`mlp_mnist.py` entraîne chaque combinaison modèle * optimiseur sur 5 seed (même découpage pour toutes), garde pour chaque graine la meilleure époque en validation, et affiche la moyenne et l'écart-type.
+`mlp_mnist.py` entraîne chaque combinaison modèle * optimiseur sur 5 seed (même découpage pour toutes), garde pour chaque graine la meilleure epoch en validation, et affiche la moyenne et l'écart-type.
 
-Exactitude de validation à la meilleure époque, 5 graines, 9 époques, batch 128 :
+Exactitude de validation à la meilleure epoch, 5 graines, 9 epochs, batch 128 :
 
 | Modèle (paramètres)                  | SGD lr 0.1     | Momentum 0.9 lr 0.01 | AdamW lr 1e-3  | AdEMAMix lr 2e-4   |
 |--------------------------------------|----------------|----------------------|----------------|--------------------|
@@ -189,7 +200,7 @@ Le MLP 256 avec AdamW, évalué une seule fois sur le jeu de test : **97,7 %**.
 Ce que j'en retiens :
 
 - L'architecture compte bien plus que l'optimiseur : plus de 5 points entre le modèle linéaire et un MLP, quelques dixièmes au plus entre les optimiseurs.
-- Les optimiseurs se valent à peu près avec mes hyperparamètres (un seul lr chacun). AdEMAMix est légèrement devant sur le linéaire et le plus gros MLP. La vraie différence est la vitesse : AdamW et AdEMAMix atteignent leur meilleure époque vers 4-6 puis surapprennent, SGD et le momentum n'ont souvent pas fini à 9 époques.
+- Les optimiseurs se valent à peu près avec mes hyperparamètres (un seul lr chacun). AdEMAMix est légèrement devant sur le linéaire et le plus gros MLP. La vraie différence est la vitesse : AdamW et AdEMAMix atteignent leur meilleure epoch vers 4-6 puis surapprennent, SGD et le momentum n'ont souvent pas fini à 9 epochs.
 - Le MLP 256 est le meilleur compromis : 4 fois plus de paramètres ne rapportent que ~0,2 point.
 - Le bottleneck fait 2 points de mieux que le linéaire avec un nombre de paramètres comparable, mais il est instable avec SGD à lr 0.1.
 - Le découpage de la validation pèse autant que ces écarts : le même modèle passe de 97,4 % à 98,1 % selon les 6 000 images mises de côté.
@@ -199,36 +210,72 @@ Ce que j'en retiens :
 **DISCLAIMER** : Ne connaissant pas Tkinter, j'ai fait l'interface a l'aide de l'IA générative. De plus, j'ai utilisé l'IA pour la 
 fonction de téléchargement du dataset de MNIST sans avoir a importer TensorFlow, qui est lourd.
 
-`dessin.py` : une fenêtre tkinter où l'on dessine un chiffre à la souris, avec les 10 probabilités du MLP en temps réel. Le dessin est préparé comme les images de MNIST : recadré dans une boîte de 20 × 20, puis centré sur son centre de masse dans une image 28 × 28. Elle montre bien les limites du modèle : un 9 ou un 1 « à l'européenne », absents de MNIST, sont pris pour un 3 ou un 9, avec plus de 80 % de confiance.
+`interface.py` : une fenêtre tkinter où l'on dessine un chiffre à la souris, avec les 10 probabilités du MLP en temps réel. Le dessin est préparé comme les images de MNIST en étant recadré dans une fenetre de 20 * 20, puis centré sur son "centre de masse" dans une image 28 * 28. 
 
 ### Les points clés :
 
 - Pourquoi la normalisation fait partie du modèle -> un utilisateur doit pouvoir lui donner une image brute sans connaitre les paramètres choisi à l'entrainement
 - La loss initiale vaut environ Log(nb classe) car le modèle non entrainé est censé prédire chaque classe de manière uniforme. Cependant, le choix d'init fait un peu varier cette valeur
 - Sur de petit batch, la loss d'entrainement peut beaucoup varier (par exemple passer 0.004 à 0.1 entre deux batch). Le problème est qu'une seule image ratée sur 32 suffit a fortement impacter la loss.
-- Différence entre learning rate entre SGD et Adam : le pas de SGD vaut environ `lr × grad` alors que celui d'Adam environ `lr`
+- Différence entre learning rate entre SGD et Adam : le pas de SGD vaut environ `lr * grad` alors que celui d'Adam environ `lr`
 - Le early stopping : la loss de validation remonte dès que le modèle commence à mémoriser les exemples plutôt que la règle sous-jacente alors que celle d'entraînement continue de baisser. Le modèle fait de l'overfiting et généralise moins bien : il vaut mieux l'arrêter avant.
 - MLP qui se trompe avec 87 % de confiance -> la softmax répartit toujours 100 % entre les 10 classes, meme si l'entrée ressemble à rien de connue. Il faudrait
   ajouter une classe "unknown" par exemple, mais l'entrainement est plus compliqué (c'est.
 
 
-## Étape 06 : CNN (en cours)
+## Étape 3.5 : CNN (en cours)
 
-J'ai avancé l'étape 06 avant les embeddings vu que c'est la suite logique du MLP et qu'on peut tester sur MNIST
+J'ai avancé l'étape 6 en tant qu'étape 3.5 vu que c'est la suite logique du MLP et qu'on peut tester sur MNIST
 
 ### La convolution dans l'autograd
-
-Deux approche qui font le meme calcul :
+ 
+Pour calculer les conv j'ai trois méthodes qui font la meme chose :
 
 - `ultra_naive_conv` : Version très simple mais particulièrement lente de la convolution. Pour chaque position de sortie
 , on découpe le patch pixel par pixel, on empile tous les patchs avec `stack`, puis un seul matmul avec le kernel flatten. Ca construit des milliers de nœuds dans le graphe donc c'est surtout pour tester
-- `cross_corr2d` : Version optimisée. Au lieu de loop sur les positions de sortie, on boucle sur les cases du kernel: pour chaque case `(u, v)`, toute l'image décalée de `(u, v)` est une slice qu'on multiplie par le poids de la case du kernel. Avec un kernel 3x3 ca fait 9 tranches, au lieu d'une boucle sur toutes les positions de l'image. Cette version gère plusieurs canaux d'entrée et de sortie (noyau `(C_out, C_in, kh, kw)`, avec un `@` sur l'axe des canaux), le biais, le stride et la dilatation.
-
+- `cross_corr2d` : Version optimisée. Au lieu de loop sur les positions de sortie, on boucle sur les cases du kernel: pour chaque case `(u, v)`, toute l'image décalée de `(u, v)` est une slice qu'on multiplie par le poids de la case du kernel. Avec un kernel 3x3 ca fait 9 tranches, au lieu d'une boucle sur toutes les positions de l'image. Cette version gère plusieurs canaux d'entrée et de sortie (noyau `(C_out, C_in, kh, kw)`, avec un `@` sur l'axe des canaux), le biais, le stride et la dilatation. Genere par contre beaucoup d'op dans le graphe.
+- `cross_corr2d_fused` : Version utilisée par mon `Conv2D`. Une seule opération dans le graphe, avec le forward et le backward écrits "à la main" en NumPy. Le forward range tous les patchs dans une grande matrice (im2col) et fait un seul produit matriciel. Le backward fait le contraire (col2im).
+  
 
 Autres ajouts :
 
 - `stack` : empile des BasicTensor sur un nouvel axe avec le backward qui fait l'inverse, redécoupe le grad et rend à chaque BasicTensor d'origine.
 - `@` avec des vecteurs 1-D. Marchait pas avant, maintenant ca transforme les vecteurs en une matrice 1D `(1, k)` ou `(k, 1)`, applique les formules habituelles, puis revient à la shape d'origine.
+- `zero_pad2D` : ajoute des zéros autour des deux derniers axes. Le backward garde juste la partie centrale du gradient.
+- `max_pool2d` : les mêmes tranches que la convolution, mais réduites avec un `maximum` au lieu d'une somme. Gère le noyau, le stride et la dilatation.
+- `backward()` Vide le graphe au fur et à mesure (comme PyTorch), avec une option `retain_graph`.
+
+### Les modules
+
+- `Conv2D` : poids `(C_out, C_in, kh, kw)` initialisés avec He (fan_in = `C_in * kh * kw`), biais optionnel, stride, dilatation et padding.
+- `MaxPool2D` : par défaut 2 * 2, qui divise chaque côté par deux. La stride vaut le noyau si on ne le donne pas.
+- `BatchNorm2D` : normalise chaque channel avec la moyenne et la variance du batch pendant le train et avec des estimateur pendant le test.
+- `Unsqueeze` : ajoute l'axe des canaux, `(B, 28, 28) → (B, 1, 28, 28)`.
+
+### Deux bugs trouvés grâce au CNN
+
+- **Une fuite mémoire dans l'autograd depuis l'étape 00.** Chaque op garde une fonction `_backward` qui utilise sa sortie, et la sortie garde cette fonction. Python supprime pas l'objet et donc on en a de plus en plus.
+ Avec le MLP les graphes faisaient quelques Mo et ça passait inaperçu, avec le CNN c'était environ 100 Mo par batch ce qui me sature la RAM et me fait tourner le SSD à 100 %. Libérer le graphe après le backward permet d'utiliser que 250Mo de ram au lieu de... 8Go.
+- **La sliding variance de BatchNorm tombait à zéro.** `n / n - 1` au lieu de `n / (n - 1)` : la priorité des opérations donne `1 - 1 = 0`. En entraînement rien ne se voyait mais en éval ca donne des activations multipliées par environ 300, avec une loss de validation qui monte à 150 000.
+
+### Résultats
+
+Précision de validation à la meilleure epoch, 5 seeds, 10 epochs (détails dans `resultats_cnn_schedulers.md`) :
+
+| Configuration         | Linéaire (7 850)   | MLP 256 (203 530)  | CNN (9 098)        |
+|-----------------------|--------------------|--------------------|--------------------|
+| SGD lr 0.1            | 91.57 ± 0.21 %     | 97.58 ± 0.13 %     | 98.09 ± 0.19 %     |
+| Momentum 0.9 lr 0.01  | 91.61 ± 0.09 %     | 97.59 ± 0.05 %     | 98.32 ± 0.15 %     |
+| AdamW lr 1e-3         | 91.79 ± 0.12 %     | 97.74 ± 0.07 %     | 98.26 ± 0.15 %     |
+| AdamW lr 1e-3 + WSD   | **92.05 ± 0.05 %** | **98.08 ± 0.10 %** | **98.38 ± 0.13 %** |
+
+Avec BatchNorm et deux fois plus de filtres (16 puis 32, 1 seed, 12 epochs) : **98,70 %** avec AdamW + WSD.
+
+Ce que j'en retiens :
+
+- Le CNN fait mieux que le MLP 256 avec 22 fois moins de paramètres. À taille égale, il gagne 6 points sur la régression logistique.
+- WSD est le meilleur scheduler pour AdamW sur les trois modèles : la descente finale du lr marche bien et la meilleure epoch est toujours la dernière sur 10 epochs.
+- J'ai pas encore franchi la barre des 99 %. Avec BatchNorm on a le modèle qui fini par sur-apprendre. La prochaine étape est l'augmentation de données.
 
 ### Les points clés :
 
@@ -239,6 +286,10 @@ Autres ajouts :
 - Pourquoi la convolution est équivariante par translation : décaler l'image décale la sortie d'autant.
 - Le kernel a une shape `(C_out, C_in, kh, kw)` : chaque layer de l'image d'entrée a son propre filtre, et on peut decider d'avoir plusieurs layer en sortie.
   (par exemple (R,G,B,IR) -> (Noir et blanc + temperature) donnerait C_in = 4, C_out = 2). kh et kw est simplement la hauteur et largeur du filtre.
+- Pourquoi une copie au forward devient une somme au backward : un pixel utilisé dans plusieurs patchs (ou un biais ajouté partout par broadcast) reçoit la somme des gradients de toutes ses copies.
+- Pourquoi le CNN est lent malgré peu de paramètres : chaque poids sert à toutes les positions, et les activations sont bien grosse (8 * 28 * 28 par image contre 256 pour le MLP). Le processeur passe son temps à déplacer de la mémoire.
+- Pourquoi BatchNorm a deux modes : en éval, une image doit être prédite de la même façon qu'elle soit seule ou dans un batch, donc on ne peut pas utiliser les stats du batch.
+- Pourquoi une conv suivie d'une BatchNorm n'a pas de biais : BatchNorm permet déjà d'ajouter un biais, ca a rien d'ajouter deux fois un biais d'affilé
 
 
 ## Exemples
@@ -308,7 +359,8 @@ for pas in range(100):
 Et MNIST, avec l'étape 03 :
 
 ```bash
-uv run python -m src.s03_mnist.mlp_mnist   # la comparaison des modèles et des optimiseurs
+uv run python -m src.s03_mnist.mnist   # la comparaison des modèles et des optimiseurs
+uv run python -m src.s03_mnist.mnist --seeds 5 --epochs 10 --processus 5   # les seeds en parallèle
 uv run python -m src.s03_mnist.interface   # la démo : dessiner un chiffre
 ```
 
@@ -329,7 +381,7 @@ comme référence dans les tests. Il sera utilisé pour entrainer les modèles.
 uv run pytest
 ```
 
-Déjà près de 600 tests, construit de différentes manières :
+Près de 770 tests, construit de différentes manières :
 
 - Tests vs NumPy pour le `BasicNDArray` : test si avec les mêmes données on a les mêmes résultats, y compris après transpose et broadcast.
 - Tests vs PyTorch pour l'autograd : mêmes chose qu'au dessus.
@@ -339,8 +391,12 @@ Déjà près de 600 tests, construit de différentes manières :
 - Tests statistiques pour les initialisations : un test de Kolmogorov-Smirnov vérifie que les poids suivent la même loi que ceux de `torch.nn.init`.
 - Tests vs `torch.optim` pour les optimiseurs : les mêmes paramètres que PyTorch après chaque pas, en float64, sur des minibatchs différents, avec une couche qui n'a de gradient qu'un pas sur deux, et sans `zero_grad` (les gradients s'accumulent). Plus un test qui montre qu'Adam + L2 et AdamW divergent, alors qu'avec SGD les deux sont identiques.
 - Tests vs une implémentation de référence pour AdEMAMix (PyTorch n'en a pas) : l'Algorithm 1 du papier en NumPy, avec le gradient analytique de la fonction de Rosenbrock. La même trajectoire avec et sans schedulers, AdamW retrouvé quand α = 0, et une demi-vie de m₂ qui croît linéairement.
-- Tests du chargement des données : le découpage et les batchs ne perdent ni ne dupliquent aucun exemple, chaque image garde son étiquette, chaque époque donne un nouvel ordre reproductible. Et le modèle MNIST complet (`Flatten`, `Normalize`, `Linear`, cross-entropy avec des indices) comparé à PyTorch : même loss, mêmes gradients.
-- Tests de la convolution : `cross_corr2d` comparée à la version naive (plusieurs canaux, stride, dilatation, noyau rectangulaire, avec et sans biais), au gradcheck, et à `F.conv2d` de PyTorch. Plus un test d'équivariance : décaler l'image décale la sortie.
+- Tests du chargement des données : le découpage et les batchs ne perdent ni ne dupliquent aucun exemple, chaque image garde son étiquette, chaque epoch donne un nouvel ordre reproductible. Et le modèle MNIST complet (`Flatten`, `Normalize`, `Linear`, cross-entropy avec des indices) comparé à PyTorch : même loss, mêmes gradients.
+- Tests de la convolution : `cross_corr2d` et `cross_corr2d_fused` comparées à la version naive (plusieurs canaux, stride, dilatation, noyau rectangulaire, avec et sans biais), au gradcheck, et à `F.conv2d` de PyTorch. Plus un test d'équivariance : décaler l'image décale la sortie.
+- Tests des modules du CNN : un noyau identité avec padding qui rend l'image (alignement du padding), le max-pooling comparé à une boucle sur les fenêtres avec le gradient vérifié pixel par pixel, et un petit CNN qui apprend un batch par cœur.
+- Tests de BatchNorm : normalisation par canal, statistiques glissantes qui convergent vers les vraies (le test qui aurait attrapé le bug du `n / n - 1`), une image prédite pareil seule ou dans un batch, et comparaison à `nn.BatchNorm2d` en train et en eval.
+- Tests de la mémoire : avec le garbage collector désactivé un tensor intermédiaire quand même doit être libéré à la fin du backward.
+- Tests des schedulers : les mêmes lr pas à pas que `torch.optim.lr_scheduler`, et la même trajectoire qu'un entraînement PyTorch avec warmup.
 
 Disclaimer : comme les tests ne sont pas forcément la partie la plus intéressante à écrire dans le projet, j'ai pris
 la décision de déléguer leur écriture à des LLM (Claude pour l'instant). 
@@ -355,16 +411,18 @@ src/
   s01_module_and_init/
     module.py            # BasicModule, BasicParameter
     init.py              # Initialisations (He, Xavier, LeCun...)
-    layers.py            # Modules spécifiques (Linear, ReLU, Sequential, Flatten, Normalize)
+    layers.py            # Modules spécifiques (Linear, ReLU, Sequential, Flatten, Normalize, Conv2D, MaxPool2D, BatchNorm2D, Unsqueeze)
   s02_optimizer/
     optimizer.py         # Optimizer, SGD, MomentumGradient, Adam, AdamW, AdEMAMix
+    lr_scheduler.py      # LinearScheduler, CosineScheduler, SequentialScheduler, WSDScheduler
     xor.py               # XOR : comparaison des optimiseurs, inspection des neurones
   s03_mnist/
     donnees.py           # Téléchargement et chargement de MNIST 
     utils.py             # split, minibatch, BasicDataLoader
-    mlp_mnist.py         # Modèles, entraînement, évaluation, comparaison
+    mnist.py         # Modèles (MLP et CNN), entraînement, évaluation, comparaison en parallèle
     interface.py         # Démo : dessiner un chiffre, prédiction en temps réel
-    resultats_mlp.md     # Résultats du test
+    resultats_mlp.md     # Résultats des MLP
+    resultats_cnn_schedulers.md  # Résultats du CNN et des schedulers
 tests/
   s00_autograd_and_tensors/
     basic_nd_array_test.py
@@ -373,8 +431,10 @@ tests/
   s01_module_and_init/
     init_test.py
     module_test.py
+    layers_test.py
   s02_optimizer/
     optimizer_test.py
+    scheduler_test.py
   s03_mnist/
     mlp_test.py
 ```

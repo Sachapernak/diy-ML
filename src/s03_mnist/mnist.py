@@ -1,10 +1,11 @@
 """
-MNIST : comparer plusieurs modeles et plusieurs optimiseurs, sur plusieurs graines.
+MNIST : comparer plusieurs modeles et plusieurs optimiseurs, sur plusieurs seed.
 
 Lancer :  uv run python -m src.s03_mnist.mlp_mnist
           uv run python -m src.s03_mnist.mlp_mnist --seeds 5 --epochs 9 --processus 4
 
-Chaque run (modele, optimiseur, seed) tourne dans son propre processus, sur son propre coeur.
+Les combinaisons (modele, optimiseur) passent une par une. Pour chacune, les seed
+tournent en parallele, chacune dans son propre processus, sur son propre coeur.
 """
 
 import argparse
@@ -21,9 +22,12 @@ import numpy as np
 from src.s01_module_and_init.module import BasicParameter
 from src.s00_autograd_and_tensors.autograd import BasicTensor, no_grad
 from src.s01_module_and_init.init import Init
-from src.s01_module_and_init.layers import Sequential, Flatten, Normalize, Linear, ReLU, Unsqueeze, Conv2D, MaxPool2D
+from src.s01_module_and_init.layers import Sequential, Flatten, Normalize, Linear, ReLU, Unsqueeze, Conv2D, MaxPool2D, \
+    BatchNorm2D
 from src.s01_module_and_init.module import BasicModule
 from src.s02_optimizer.optimizer import SGD, MomentumGradient, AdamW, AdEMAMix, Optimizer
+from src.s02_optimizer.lr_scheduler import (LrScheduler, LinearScheduler, CosineScheduler,
+                                         SequentialScheduler, WSDScheduler)
 from src.s03_mnist.donnees import charger_mnist
 from src.s03_mnist.utils import split, BasicDataLoader
 
@@ -32,9 +36,9 @@ from src.s03_mnist.utils import split, BasicDataLoader
 SEED_SPLIT = 42
 VALIDATION_PROP = 0.1
 
-EPOCHS = 10
+EPOCHS = 12
 BATCH_SIZE = 128
-NB_SEEDS = 5
+NB_SEEDS = 1
 
 DEFAULT_SEED = 0
 
@@ -151,6 +155,47 @@ def CNN_classique(moyenne, ecart_type, rng):
         Linear(16 * 7 * 7, 10, rng=rng, init=Init.lecun_),  # -> (B, 10)
     )
 
+def CNN_bn(moyenne, ecart_type, rng):
+    return Sequential(
+        Normalize(moyenne, ecart_type),
+        Unsqueeze(1),                                                                       # (B, 1, 28, 28)
+        Conv2D(1, 16, 3, padding_size=1, rng=rng, bias=False),   # (B, 16, 28, 28)
+        BatchNorm2D(16),
+        ReLU(),
+        MaxPool2D(),                                                                        # (B, 16, 14, 14)
+        Conv2D(16, 32, 3, padding_size=1, rng=rng, bias=False),  # (B, 32, 14, 14)
+        BatchNorm2D(32),
+        ReLU(),
+        MaxPool2D(),                                                        # (B, 32, 7, 7)
+        Flatten(),                                                          # (B, 1568)
+        Linear(32 * 7 * 7, 10, rng=rng, init=Init.lecun_),       # (B, 10)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Schedulers : fn(optimiseur, pas_total) -> scheduler
+# ---------------------------------------------------------------------------
+
+def cosinus(optimizer, total_step):
+    return CosineScheduler(optimizer, total_iters=total_step, eta_min=0.0)
+
+
+def warmup_cosinus(optimizer, total_step, part_warmup=0.05):
+    """Warmup lineaire sur 5% des pas, puis cosinus sur le reste"""
+    warmup = max(1, int(part_warmup * total_step))
+    return SequentialScheduler(optimizer,
+                               [LinearScheduler(optimizer, start_factor=0.1, total_iters=warmup),
+                                CosineScheduler(optimizer, total_iters=total_step - warmup)],
+                               milestones=[warmup])
+
+
+def wsd(optimizer, total_step, part_warmup=0.05, part_decay=0.2):
+    """Warmup sur 5% des step, reste, puis descente en 1 - sqrt sur les 20% derniers."""
+    return WSDScheduler(optimizer, total_steps=total_step,
+                        warmup_steps=max(1, int(part_warmup * total_step)),
+                        decay_steps=int(part_decay * total_step),
+                        decay_shape="1-sqrt")
+
 
 # ---------------------------------------------------------------------------
 # Entrainement et evaluation
@@ -159,13 +204,15 @@ def CNN_classique(moyenne, ecart_type, rng):
 def train_une_epoch(model: BasicModule,
                     loader: BasicDataLoader,
                     optimizer,
-                    loss_fn) -> float:
+                    loss_fn,
+                    scheduler: LrScheduler | None = None) -> float:
     """
     Entraine un modèle sur l'entièreté du dataset, une fois
     :param model: model a entrainer
     :param loader: dataloader pour les batchs
     :param optimizer: optimizer a utiliser
     :param loss_fn: fonction de loss a utiliser
+    :param scheduler: scheduler de lr, avance d'un pas apres chaque optimizer.step() (None : lr constant)
     :return: la losse moyenne de l'epoch
     """
     model.train()
@@ -175,6 +222,8 @@ def train_une_epoch(model: BasicModule,
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
 
         # Ponderation par la taille du batch car le dernier batch est plus petit
         somme += float(loss.data) * len(x)
@@ -206,6 +255,7 @@ def entrainer_modele(donnees: dict,
                      modele_factory: Callable[[float, float, np.random.Generator], BasicModule] = mlp_256,
                      optim_factory: Callable[[Iterable[BasicParameter],
                                               float, ], Optimizer] = lambda p, t: AdamW(p, learning_rate=1e-3),
+                     scheduler_factory: Callable[[Optimizer, int], LrScheduler] | None = None,
                      epochs: int = EPOCHS,
                      batch_size: int = BATCH_SIZE,
                      seed: int = DEFAULT_SEED,
@@ -220,7 +270,9 @@ def entrainer_modele(donnees: dict,
     :param modele_factory: (moyenne, ecart_type, rng) -> modele
         Instancie le modele
     :param optim_factory: (params, pas_total) -> optimiseur
-        pas_total sert aux schedulers (AdEMAMix et plus tard le scheduler de lr)
+        pas_total sert aux schedulers internes d'AdEMAMix (alpha et beta3)
+    :param scheduler_factory:
+        (optimiseur, pas_total) -> scheduler de lr, ou None pour un lr constant
     :param epochs: int
         Nombre d'epochs d'entrainement
     :param batch_size: int
@@ -248,6 +300,7 @@ def entrainer_modele(donnees: dict,
 
     total_step = epochs * math.ceil(len(x_train) / batch_size)
     optimizer = optim_factory(model.parameters(), total_step)
+    scheduler = scheduler_factory(optimizer, total_step) if scheduler_factory is not None else None
 
     if verbose:
         loss_init, _ = evaluer(model, val_loader, loss_fn)
@@ -257,7 +310,7 @@ def entrainer_modele(donnees: dict,
 
     for epoch in range(epochs):
         t0 = time.perf_counter_ns()
-        loss_train = train_une_epoch(model, train_loader, optimizer, loss_fn)
+        loss_train = train_une_epoch(model, train_loader, optimizer, loss_fn, scheduler)
         t1 = time.perf_counter_ns()
         dt = (t1 - t0) / 1_000_000  # en ms
 
@@ -267,7 +320,8 @@ def entrainer_modele(donnees: dict,
                            "loss_val": loss_val, "acc_val": acc_val})
         if verbose:
             print(f"{prefixe}  epoque {epoch + 1:>2}/{epochs} | loss train {loss_train:.4f} "
-                  f"| loss val {loss_val:.4f} | acc val {100 * acc_val:.2f} % | dt={dt / 1000:.4f} s", flush=True)
+                  f"| loss val {loss_val:.4f} | acc val {100 * acc_val:.2f} % "
+                  f"| lr {optimizer.learning_rate:.2e} | dt={dt / 1000:.1f} s", flush=True)
 
     return model, historique
 
@@ -282,22 +336,32 @@ def meilleure_epoch(historique: list[dict]) -> dict:
 # -----------------------------------------------------------------------
 
 MODELES = {
-    "lineaire": lineaire,
-    "mlp 256": mlp_256,
+    #"lineaire": lineaire,
+    #"mlp 256": mlp_256,
     # "mlp 512-256": mlp_512_256,
     # "mlp botteneck" : mlp_bottleneck,
     # "mlp huge" : mlp_huge,
-    "CNN": CNN_classique,
+    #"CNN": CNN_classique,
+    "CNN_bn" : CNN_bn,
 }
 
-# (params, pas_total) -> optimiseur
+# nom -> (fn(params, pas_total) -> optimiseur, fn(optimiseur, pas_total) -> scheduler ou None)
+# None : lr constant
 OPTIMISEURS = {
-    "SGD lr 0.1": lambda p, t: SGD(p, learning_rate=0.1),
-    "Momentum 0.9 lr 0.01": lambda p, t: MomentumGradient(p, learning_rate=0.01, momentum=0.9),
-    "AdamW lr 1e-3": lambda p, t: AdamW(p, learning_rate=1e-3),
-    # lr reduit pour compenser alpha, et schedulers sur l'entrainement
-    "AdEMAMix lr 2e-4": lambda p, t: AdEMAMix(p, learning_rate=2e-4, alpha=8.0, t_alpha=t, t_beta=t),
+    #"SGD lr 0.1":                 (lambda p, t: SGD(p, learning_rate=0.1), None),
+    #"SGD lr 0.1 + cos":           (lambda p, t: SGD(p, learning_rate=0.1), cosinus),
 
+    #"Momentum 0.9 lr 0.01":       (lambda p, t: MomentumGradient(p, learning_rate=0.01, momentum=0.9), None),
+    #"Momentum 0.9 lr 0.01 + cos": (lambda p, t: MomentumGradient(p, learning_rate=0.01, momentum=0.9), cosinus),
+
+    #"AdamW lr 1e-3":              (lambda p, t: AdamW(p, learning_rate=1e-3), None),
+    #"AdamW lr 1e-3 + warmup/cos": (lambda p, t: AdamW(p, learning_rate=1e-3), warmup_cosinus),
+    "AdamW lr 1e-3 + WSD":        (lambda p, t: AdamW(p, learning_rate=1e-3), wsd),
+
+    # lr reduit pour compenser alpha, et schedulers internes (alpha, beta3) sur l'entrainement
+    "AdEMAMix lr 3e-4":           (lambda p, t: AdEMAMix(p, learning_rate=3e-4, alpha=8.0, t_alpha=t, t_beta=t), None),
+    #"AdEMAMix lr 2e-4 + cos":     (lambda p, t: AdEMAMix(p, learning_rate=2e-4, alpha=8.0, t_alpha=t, t_beta=t), warmup_cosinus),
+    "AdEMAMix lr 1e-3 + WSD":     (lambda p, t: AdEMAMix(p, learning_rate=1e-3, alpha=8.0, t_alpha=t, t_beta=t), wsd),
 }
 
 # ---------------------------------------------------------------------------
@@ -318,7 +382,8 @@ def _lancer_un_run(nom_modele: str, nom_optim: str, seed: int, epochs: int):
     Un run complet dans son un propre thread.
     Passer les noms du modele et de l'optim pas les fcts
     """
-    _, historique = entrainer_modele(_DONNEES, MODELES[nom_modele], OPTIMISEURS[nom_optim],
+    fabrique_optim, fabrique_scheduler = OPTIMISEURS[nom_optim]
+    _, historique = entrainer_modele(_DONNEES, MODELES[nom_modele], fabrique_optim, fabrique_scheduler,
                                      epochs=epochs, seed=seed,
                                      prefixe=f"[{nom_modele} | {nom_optim} | seed {seed}]")
     return nom_modele, nom_optim, seed, historique
@@ -366,36 +431,43 @@ def get_trained_mnist(epochs: int = 5, seed: int = DEFAULT_SEED, verbose: bool =
 
 if __name__ == "__main__":
     # NOTE : Partie multi-threading faite a l'aide de l'IA générative car je n'ai pas encore vu ca
-    parser = argparse.ArgumentParser(description="Compare modeles et optimiseurs sur MNIST, sur plusieurs graines.")
-    parser.add_argument("--seeds", type=int, default=NB_SEEDS, help="nombre de graines par combinaison")
+    parser = argparse.ArgumentParser(description="Compare modeles et optimiseurs sur MNIST, sur plusieurs seed.")
+    parser.add_argument("--seeds", type=int, default=NB_SEEDS, help="nombre de seed par combinaison")
     parser.add_argument("--epochs", type=int, default=EPOCHS)
-    parser.add_argument("--processus", type=int, default=5,
-                        help="nombre de runs en parallele (defaut : un par run, sans depasser coeurs - 1)")
+    parser.add_argument("--processus", type=int, default=None,
+                        help="nombre de seed en parallele (defaut : une par seed, sans depasser coeurs - 1)")
     args = parser.parse_args()
 
     # Chaque processus sur un coeur
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[variable] = "1"
 
-    taches = [(nom_modele, nom_optim, seed)
-              for nom_modele in MODELES
-              for nom_optim in OPTIMISEURS
-              for seed in range(args.seeds)]
-    nb_processus = choisir_nb_processus(len(taches), args.processus)
-    print(f"{len(taches)} runs, {nb_processus} en parallele, {args.epochs} epoques chacun\n", flush=True)
+    combinaisons = [(nom_modele, nom_optim) for nom_modele in MODELES for nom_optim in OPTIMISEURS]
+    nb_processus = choisir_nb_processus(args.seeds, args.processus)
+    print(f"{len(combinaisons)} combinaisons l'une apres l'autre, {args.seeds} seed chacune, "
+          f"{nb_processus} seed en parallele, {args.epochs} epoques\n", flush=True)
 
     # historiques[(modele, optimiseur)][graine] = historique
-    historiques = {(m, o): {} for m in MODELES for o in OPTIMISEURS}
+    historiques = {}
     debut = time.perf_counter()
 
-    # "spawn" : chaque processus repart de zero, comme sous Windows, quel que soit le systeme
+    # charge qu'une fois mnist
     with ProcessPoolExecutor(max_workers=nb_processus, initializer=_init_processus,
                              mp_context=multiprocessing.get_context("spawn")) as pool:
-        futures = [pool.submit(_lancer_un_run, m, o, seed, args.epochs) for m, o, seed in taches]
-        for future in as_completed(futures):
-            nom_modele, nom_optim, seed, historique = future.result()
-            historiques[(nom_modele, nom_optim)][seed] = historique
-            print(f"-- fini : {nom_modele} | {nom_optim} | seed {seed}", flush=True)
+        for nom_modele, nom_optim in combinaisons:
+            print(f"\n== {nom_modele} | {nom_optim}", flush=True)
+            debut_combinaison = time.perf_counter()
+
+            # fait toutes les seed d'un coup
+            futures = [pool.submit(_lancer_un_run, nom_modele, nom_optim, seed, args.epochs)
+                       for seed in range(args.seeds)]
+            historiques[(nom_modele, nom_optim)] = {}
+            for future in as_completed(futures):
+                _, _, seed, historique = future.result()
+                historiques[(nom_modele, nom_optim)][seed] = historique
+
+            print(f"-- fini : {nom_modele} | {nom_optim} en "
+                  f"{(time.perf_counter() - debut_combinaison) / 60:.1f} min", flush=True)
 
     print(f"\nTemps total : {(time.perf_counter() - debut) / 60:.1f} min", flush=True)
 
@@ -408,17 +480,10 @@ if __name__ == "__main__":
         resultats.append((nom_modele, nom_optim, acc, loss, epochs))
 
     # affichage de la meilleure epoch pour chaque seed pour chaque combinaison de modele et optim, + moyenne et ecart-type
-    print(f"\n\nMeilleure epoch en validation sur {args.seeds} graines :")
-    print(f"  {'modele':<12} | {'optimiseur':<22} | {'acc val':<15} | {'loss val':<17} | epoch")
+    print(f"\n\nMeilleure epoch en validation sur {args.seeds} seed :")
+    print(f"  {'modele':<12} | {'optimiseur':<28} | {'acc val':<15} | {'loss val':<17} | epoch")
 
     for nom_modele, nom_optim, acc, loss, epochs in resultats:
-        print(f"  {nom_modele:<12} | {nom_optim:<22} | {100 * acc.mean():5.2f} +/- {100 * acc.std():4.2f} % "
+        print(f"  {nom_modele:<12} | {nom_optim:<28} | {100 * acc.mean():5.2f} +/- {100 * acc.std():4.2f} % "
               f"| {loss.mean():.4f} +/- {loss.std():.4f} | {epochs}")
 
-    donnees = preparer_donnees(val_fraction=0.1, data_seed=SEED_SPLIT)
-
-    # test d'un modèle en particulier
-    model, _ = entrainer_modele(donnees, mlp_256, OPTIMISEURS["AdamW lr 1e-3"], epochs=7, seed=0)
-    test_loader = BasicDataLoader(*donnees["test"], batch_size=1024, shuffle=False)
-    loss_test, acc_test = evaluer(model, test_loader, BasicTensor.cross_entropy)
-    print(f"TEST : acc {100 * acc_test:.2f} %, loss {loss_test:.4f}")

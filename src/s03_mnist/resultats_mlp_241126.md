@@ -2,7 +2,7 @@
 
 ### Script utilisé :
 
-- mlp_mnist.py
+- mnist.py (ancienne version !)
 
 ### Durée d'exécution : 
 - 70 minutes environ

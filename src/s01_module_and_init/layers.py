@@ -264,5 +264,84 @@ class MaxPool2D(BasicModule):
 
         return x.max_pool2d(self.kernel, self.stride, self.dilation)
 
+class BatchNorm2D(BasicModule):
+    """
+    Normalise les image 2D
+    """
+
+    def __init__(self,
+                 nb_channel: int,
+                 eps= 1e-05,
+                 momentum= 0.1,
+                 affine= True,
+                 bias=True,
+                 track_running_stats=True):
+        super().__init__()
+
+        self.nb_channel = nb_channel
+
+        self.eps = eps
+        self.momentum = momentum
+        self.track_running_stats = track_running_stats
+
+        self.affine = None
+        if affine:
+            self.affine = BasicParameter(np.zeros((nb_channel,)))
+
+        self.bias = None
+        if bias:
+            self.bias = BasicParameter(np.zeros(nb_channel,))
+
+        self.running_mean = None
+        self.running_var = None
+        if track_running_stats:
+            self.running_mean = np.zeros((1,nb_channel, 1, 1), dtype=np.float32)
+            self.running_var = np.ones((1,nb_channel, 1, 1), dtype=np.float32)
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        if self.bias is not None:
+            Init.zeros_(self.bias)
+
+        if self.affine is not None :
+            Init.ones_(self.affine)
+
+
+    def forward(self, x: BasicTensor) -> BasicTensor:
+        self._check_is_correct_type(x)
+        if x.shape[1] != self.nb_channel:
+            raise ValueError(f"Expected {self.nb_channel} as x.shape[1] but got {x.shape[1]}.")
+
+        # on enregistre les moyennes pendant l'entrainement
+        if self.training or not self.track_running_stats:
+            # format attendu : (B, C, H, W)
+            # on fait sur nb_channel donc on fait le mean sur tout sauf le C
+            esp_x = x.mean(axis=(0, 2, 3), keepdims=True)
+            var_x = ((x - esp_x) ** 2).mean(axis=(0, 2, 3), keepdims=True)
+
+            if self.track_running_stats:
+                n = x.shape[0] * x.shape[2] * x.shape[3] # B * H * W le nombre de pixels
+                self.running_mean = (1 - self.momentum) * self.running_mean + self.momentum * esp_x.data
+                # n / n - 1 pour debiaiser
+                self.running_var = (1 - self.momentum) * self.running_var + self.momentum * (var_x.data * (n / (n - 1)))
+        else:
+            esp_x = self.running_mean
+            var_x = self.running_var
+
+
+        out = (x - esp_x) / ((var_x + self.eps) ** 0.5)
+
+        # biais et affine sur les channels
+        if self.affine is not None :
+            out = out * self.affine.reshape((1, self.nb_channel, 1, 1))
+
+        if self.bias is not None:
+            out = out + self.bias.reshape((1, self.nb_channel, 1, 1))
+
+        return out
+
+
+
 
 

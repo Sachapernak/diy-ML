@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from src.s00_autograd_and_tensors.autograd import BasicTensor, no_grad
-from src.s03_mnist.mlp_mnist import get_trained_mnist
+from src.s03_mnist.mnist import get_trained_mnist
 
 CENTRER = True  # recentre le chiffre comme dans MNIST
 
