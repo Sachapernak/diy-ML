@@ -1,21 +1,56 @@
 """
-Interface de prédictions de chiffres avec le MLP MNIST en temps réel.
+Interface de prédictions de chiffres avec le MLP ou le CNN MNIST en temps réel.
 
-Lancement   : uv run python -m src.s03_mnist.dessin
+Lancement   : uv run python -m src.s03_mnist.interface
 
-Met environ 30s a preparer le modèle.
+Instantané si les poids existent déjà dans weights/. Sinon le modèle est entraîné puis sauvegardé
+(environ 30 s pour le MLP, quelques minutes pour le CNN, la première fois seulement).
 
 Le code Tkinter a été en grande partie généré via l'IA générative, après avoir décrit l'interface souhaitée.
 """
+import threading
 import tkinter as tk
+from tkinter import ttk
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from src.s00_autograd_and_tensors.autograd import BasicTensor, no_grad
-from src.s03_mnist.mlp_mnist import get_trained_mnist
+from src.s03_mnist.mnist import charger
 
 CENTRER = True  # recentre le chiffre comme dans MNIST
+
+# nom affiché -> (factory, epochs) passés à charger()
+# Le CNN reprend la config des comparaisons : si ce run existe déjà dans weights/, il est chargé directement
+MODELES_DEMO = {
+    "MLP": ("mlp_256", 5),
+    "CNN": ("CNN_classique", 12),
+}
+
+# nom affiché -> nom dans OPTIMISEURS (mnist.py)
+OPTIMISEURS_DEMO = {
+    "AdamW + WSD": "AdamW lr 1e-3 + WSD",
+    "AdEMAMix": "AdEMAMix lr 1e-3 + WSD",
+}
+
+MODELE_DEFAUT = "MLP"
+
+# optimiseur choisi au départ pour chaque modèle (le choix est ensuite retenu par modèle)
+OPTIMISEUR_DEFAUT = {
+    "MLP": "AdEMAMix",
+    "CNN": "AdamW + WSD",
+}
+
+
+def charger_demo(nom_modele, nom_optim, progression=None):
+    """
+    Charge ou entraine puis save le modèle de MODELES_DEMO "nom_modele",
+    entrainé avec l'optimiseur de OPTIMISEURS_DEMO "nom_optim".
+
+    progression : (epoch_finie, epochs) -> None, appelée à chaque fin d'epoch s'il faut entrainer
+    """
+    factory, epochs = MODELES_DEMO[nom_modele]
+    return charger(factory, OPTIMISEURS_DEMO[nom_optim], epochs=epochs, progression=progression)
 
 
 class DrawingPad:
@@ -258,10 +293,123 @@ class ProbBars:
             self.canvas.itemconfig(self.texts[i], text=f"{p:.1%}" if best >= 0 else "")
 
 
+# --- Choix du modèle -----------------------------------------------------
+class ChoixModele:
+    def __init__(self, parent, root, modeles, courant, on_change):
+        """
+        Boutons radio pour MLP / CNN et l'optimiseur (AdamW + WSD / AdEMAMix).
+        """
+
+        self.root = root
+        self.modeles = modeles
+        self.courant = courant
+        self.on_change = on_change
+
+        # optimiseur retenu pour chaque modèle
+        self.optim_par_modele = dict(OPTIMISEUR_DEFAUT)
+        self.optim_par_modele[courant[0]] = courant[1]
+
+        self.choix_modele = tk.StringVar(value=courant[0])
+        self.choix_optim = tk.StringVar(value=courant[1])
+
+        self.boutons = []
+        self._ligne_radio(parent, "Modèle :", MODELES_DEMO, self.choix_modele, self._selection_modele)
+        self._ligne_radio(parent, "Optimiseur :", OPTIMISEURS_DEMO, self.choix_optim, self._selection_optim)
+
+        self.statut = tk.Label(parent, text="", fg="gray", wraplength=420, justify="left")
+        self.statut.pack(fill="x", padx=10)
+
+        # barre de chargement (une case par epoch), affichée seulement pendant un chargement
+        self.barre = ttk.Progressbar(parent, mode="determinate")
+
+    def _ligne_radio(self, parent, titre, noms, variable, commande):
+        """Une ligne "titre : (o) nom1  ( ) nom2 ..." de boutons radio"""
+        ligne = tk.Frame(parent)
+        ligne.pack(fill="x", padx=10)
+        tk.Label(ligne, text=titre, width=10, anchor="w").pack(side="left")
+
+        for nom in noms:
+            bouton = tk.Radiobutton(ligne, text=nom, value=nom, variable=variable, command=commande)
+            bouton.pack(side="left", padx=5)
+            self.boutons.append(bouton)
+
+    def _selection_modele(self):
+        nom_modele = self.choix_modele.get()
+        # remet l'optimiseur retenu pour ce modèle
+        self.choix_optim.set(self.optim_par_modele[nom_modele])
+        self._demander((nom_modele, self.choix_optim.get()))
+
+    def _selection_optim(self):
+        nom_modele, nom_optim = self.choix_modele.get(), self.choix_optim.get()
+        self.optim_par_modele[nom_modele] = nom_optim
+        self._demander((nom_modele, nom_optim))
+
+    def _demander(self, cle):
+        if cle == self.courant:
+            return
+        if cle in self.modeles:
+            self._activer(cle)
+            return
+
+        # pas encore chargé : chargement en arrière-plan, boutons désactivés en attendant
+        for bouton in self.boutons:
+            bouton.config(state="disabled")
+        self.statut.config(text=f"Chargement du {cle[0]} ({cle[1]})...")
+
+        _, epochs = MODELES_DEMO[cle[0]]
+        self.barre.config(maximum=epochs, value=0)
+        self.barre.pack(fill="x", padx=10, pady=(2, 8), after=self.statut)
+
+        resultat = {"epoch": 0}
+
+        # appelée depuis le thread d'entrainement : on note juste l'epoch, la barre est mise à jour
+        # par _attendre dans le thread principal (Tkinter ne doit pas être touché depuis un autre thread)
+        def progression(epoch, _total):
+            resultat["epoch"] = epoch
+
+        def travail():
+            try:
+                resultat["modele"] = charger_demo(*cle, progression=progression)
+            except Exception as erreur:
+                resultat["erreur"] = erreur
+
+        thread = threading.Thread(target=travail, daemon=True)
+        thread.start()
+        self._attendre(thread, cle, resultat)
+
+    def _attendre(self, thread, cle, resultat):
+        if thread.is_alive():
+            self.barre.config(value=resultat["epoch"])
+            self.root.after(200, self._attendre, thread, cle, resultat)
+            return
+
+        self.barre.pack_forget()
+        for bouton in self.boutons:
+            bouton.config(state="normal")
+
+        if "erreur" in resultat:
+            self.statut.config(text=f"Erreur pendant le chargement du {cle[0]} ({cle[1]}) : {resultat['erreur']}")
+            # retour au modèle et à l'optimiseur précédents
+            self.optim_par_modele[self.courant[0]] = self.courant[1]
+            self.choix_modele.set(self.courant[0])
+            self.choix_optim.set(self.courant[1])
+            return
+
+        self.modeles[cle] = resultat["modele"]
+        self._activer(cle)
+
+    def _activer(self, cle):
+        self.courant = cle
+        self.statut.config(text="")
+        self.on_change(self.modeles[cle])
+
+
 # --- Application ---------------------------------------------------------
 if __name__ == "__main__":
-    # chargement modele
-    model = get_trained_mnist()
+    # chargement du modèle par défaut avant d'ouvrir la fenêtre
+    depart = (MODELE_DEFAUT, OPTIMISEUR_DEFAUT[MODELE_DEFAUT])
+    modeles = {depart: charger_demo(*depart)}
+    etat = {"modele": modeles[depart]}
 
     root = tk.Tk()
     root.title("Reconnaissance de chiffres")
@@ -282,13 +430,20 @@ if __name__ == "__main__":
         if x.max() == 0:
             bars.update(None)
         else:
-            bars.update(get_probs(model, x))
+            bars.update(get_probs(etat["modele"], x))
 
         zoom = Image.fromarray((x * 255).astype(np.uint8)).resize((84, 84), Image.NEAREST)
         preview.photo = ImageTk.PhotoImage(zoom)  # garde la ref sinon l'image disparait
         preview.config(image=preview.photo)
 
     pad = DrawingPad(left, on_update=on_update)
+
+    def changer_modele(modele):
+        etat["modele"] = modele
+        on_update(pad.get_image())  # nouvelle prédiction pour le dessin en cours
+
+    ChoixModele(left, root, modeles, depart, changer_modele)
+
     on_update(pad.get_image())  # etat de base
 
     root.mainloop()

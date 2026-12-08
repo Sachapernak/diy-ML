@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import reduce
 from typing import Callable
 
 import numpy as np
@@ -129,7 +130,11 @@ class BasicTensor:
     def dtype(self):
         return self.data.dtype
 
-    def backward(self):
+    @property
+    def ndim(self):
+        return self.data.ndim
+
+    def backward(self, retain_graph = False):
         """
         Fonction pour calculer le gradient
 
@@ -140,6 +145,9 @@ class BasicTensor:
             1. On calcul l'ordre dans le graph de calcul
             2. On init le gradient à 1.0
             3. Pour chaque element dans l'ordre, on appelle sa fonction backward (si il en a une)
+            4. On vide le graphe si retain_graph est a false -> t._backward = None et t.parents = []
+               Permet d'eviter de remplir la mémoire avec les graphes des batchs précédents
+
         """
 
         if self.data.size != 1:
@@ -147,11 +155,18 @@ class BasicTensor:
 
         order = self._backward_order()
 
+        for t in order:
+            if t._backward is not None:
+                t.grad = None
+
         self.grad = np.ones_like(self.data)
 
         for t in order:
             if t._backward is not None:
                 t._backward()
+                if not retain_graph:
+                    t._backward = None
+                    t.parents = []
 
     def zero_grad(self):
         self.grad = None
@@ -163,7 +178,12 @@ class BasicTensor:
     def _needs_grad(*tensors):
         return _GRAD_ENABLED and any(t.requires_grad for t in tensors)
 
-    # OP avec symbol python
+
+
+    # =============
+    # Op avec symbol python
+    # =============
+
     def __mul__(self, other):
         if not isinstance(other, BasicTensor):
             other = BasicTensor(other)
@@ -283,12 +303,30 @@ class BasicTensor:
             #
             # grad_A = grad @ B.T
             # grad_B = A.T @ grad
-
+            #
+            # si a ou b sont des vect, les transforme en matrice "1D" pour que ca marche pareil
             def _backward():
-                self._accumulate(unbroadcast(np.matmul(out.grad, np.swapaxes(other.data, -1, -2)),
-                                             self.data.shape))
-                other._accumulate(unbroadcast(np.matmul(np.swapaxes(self.data, -1, -2), out.grad),
-                                              other.data.shape))
+                a = self.data
+                b = other.data
+
+                g = out.grad
+
+                if b.ndim == 1:
+                    b = b[:, None] # b passe en shape (shape_b, 1)
+                    g = np.expand_dims(g, -1) # ajout d'un axe a g en dernière pos
+
+                # promotion vers matrice pour que ca marche aussi pour les vect (1D)
+                if a.ndim == 1:
+                    a = a[None, :] # a passe en shape (1, shape_a)
+                    g = np.expand_dims(g, -2) # ajout d'un axe a g en avant dernière pos
+
+
+
+                self._accumulate(unbroadcast(np.matmul(g, np.swapaxes(b, -1, -2)),
+                                             a.shape).reshape(self.shape))
+                other._accumulate(unbroadcast(np.matmul(np.swapaxes(a, -1, -2), g),
+                                              b.shape).reshape(other.shape))
+
 
             out._backward = _backward
 
@@ -381,8 +419,9 @@ class BasicTensor:
             other = BasicTensor(other)
         return other.pow(self)
 
+    # =============
     # OP de base
-
+    # =============
     def mul(self, other):
         return self.__mul__(other)
 
@@ -454,23 +493,6 @@ class BasicTensor:
 
     def div(self, other):
         return self.__truediv__(other)
-
-    def relu(self):
-
-        data = np.maximum(0, self.data)
-
-        out = BasicTensor._from_op(data)
-
-        if BasicTensor._needs_grad(self):
-            out.requires_grad = True
-            out.parents = [self]
-
-            def _backward():
-                self._accumulate(out.grad * (self.data > 0))
-
-            out._backward = _backward
-
-        return out
 
     def maximum(self, other):
         if not isinstance(other, BasicTensor):
@@ -557,6 +579,336 @@ class BasicTensor:
 
         return out
 
+    # =============
+    # Op complexes
+    # =============
+
+    def relu(self):
+
+        data = np.maximum(0, self.data)
+
+        out = BasicTensor._from_op(data)
+
+        if BasicTensor._needs_grad(self):
+            out.requires_grad = True
+            out.parents = [self]
+
+            def _backward():
+                self._accumulate(out.grad * (self.data > 0))
+
+            out._backward = _backward
+
+        return out
+
+    def ultra_naive_conv(self, kernel, stride, dilation):
+        """
+        Version ultra-naive de la convolution
+        :param kernel: kernel de la conv de shape (..., kh, kw)
+        :param stride: stride
+        :param dilation: dilatation du kernel
+        :return:
+        """
+
+        # convention pytorch
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_shape = kernel.shape
+
+        patchs_item = []
+
+        i_range = range(0, h_in - (dilation[0] * (k_shape[-2] - 1)), stride[0])
+        j_range = range(0, w_in -  (dilation[1] * (k_shape[-1] - 1)), stride[1])
+
+        h_out = len(i_range)
+        w_out = len(j_range)
+
+        for i in i_range:
+            for j in j_range:
+                # (B, C, kernel_width * kernel_height)
+                patch = BasicTensor.stack([self[..., i + i_k, j + j_k]  # 1 pixel pour chaque image et canal
+                                           for i_k in range(0, k_shape[-2] * dilation[0], dilation[0])
+                                            for j_k in range(0, k_shape[-1] *  dilation[1], dilation[1])], # shape (B, C)
+                                          axis = -1)
+
+                patchs_item.append(patch)
+        # (h_out * w_out, B, C, kernel_width * kernel_height
+        patchs = BasicTensor.stack(patchs_item)
+
+        # shape = (h_out * w_out, B, C) puis reshape vers (h_out, w_out, B, C) avec (B, C) = self.shape[:-2]
+        res = (patchs @ kernel.flatten(start_axis=0)).reshape(h_out, w_out, *self.shape[:-2])
+
+        # On transpose pour paser de (h_out, w_out, b, c) a (b, c, h_out, w_out)
+        return res.transpose((2, 3, 0, 1,))
+
+
+    def cross_corr2d(self,
+                     kernel:BasicTensor,
+                     stride,
+                     dilation ,
+                     biais):
+        """
+        Calcul la cross-correlation en 2D pour les CNN
+
+        :param kernel:
+            les kernel a appliquer, de format (C_out, C_in, kernel_height, kernel_width)
+            C_out sont les channel de sortie (l'image de sortie a C_out layer)
+            C_in sont les channel d'entré (on a un filtre par layer de l'image d'entrée)
+        :param stride:
+            le nombre de case à sauter dans chaque direction d'image au format (hauteur, largeur)
+        :param dilation:
+            espace entre les point du kernel, de shape (hauteur, largeur)
+        :param biais:
+            biais a appliquer a chaque channel, format (C_out)
+        :return:
+            BasicTensor de shape (Batch, C_out, h_out, w_out)
+        """
+
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_h = kernel.shape[-2]
+        k_w = kernel.shape[-1]
+
+
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        x = self.transpose((0, 2, 3, 1)) # pour passer de (B, C, H, W) à (B, H, W, C) avant le matmult
+
+        # pour chaque case du kernel ou calcul toutes ses valeurs d'un coup
+        # l'astuce est que chaque poids s'applique sur une zone fixe qui fait la taille de la sortie et qui démare a
+        # la position du poid dans le kernel
+        #
+        # ex :
+        # [ 1 2 3 4 ]
+        # [ 5 6 7 8 ]          [a b c]                     [1 2]        [2 3] (on a juste décalé d'1 a gauche
+        # [ 9 1 2 3 ] avec K = [d e f] -> a s'applique sur [5 6], b sur [6 7]  dans l'image comme dans le res)
+        # [ 4 5 6 7 ]          [g h i]
+        #
+        #
+        # Pour prendre en compte la stride, on multiplie la "fin" de chaque morceau par la stride
+        # et on utilise [ : : stride] pour préciser de combien on avance a chaque fois
+        #
+        # Pour la dilation, on multiplie le debut par la dilation
+        #
+        data = sum(x[...,
+        u * dilation[0]: u * dilation[0] + stride[0] * (h_out - 1) + 1: stride[0],
+        v * dilation[1]: v * dilation[1] + stride[1] * (w_out - 1) + 1: stride[1], :]
+                   @ kernel[: , : , u, v].T  # Si on a plusieurs canaux on passe par @
+                   for u in range(0, k_h) for v in range(0, k_w)
+                ) # Format (B, h_out, w_out, c_out)
+
+        if biais is not None:
+            data = data + biais # on a (..., c_out), or le biais doit s'ajouter a chaque canal
+                                # numpy transforme biais de shape (C_out) en (1, 1, 1, C_out) tout seul
+
+        out = data.transpose((0, 3, 1, 2)) # format (B, c_out, h_out, w_out)
+
+        return out
+
+    def cross_corr2d_im2col(self,
+               kernel: BasicTensor,
+               stride,
+               dilation,
+               biais):
+        """
+        Fait la cross correlation via la méthode im2col, plus rapide d'environ 20% mais K fois plus de mémoire
+
+        :param kernel:
+            les kernel a appliquer, de format (C_out, C_in, kernel_height, kernel_width)
+            C_out sont les channel de sortie (l'image de sortie a C_out layer)
+            C_in sont les channel d'entré (on a un filtre par layer de l'image d'entrée)
+        :param stride:
+            le nombre de case à sauter dans chaque direction d'image au format (hauteur, largeur)
+        :param dilation:
+            espace entre les point du kernel, de shape (hauteur, largeur)
+        :param biais:
+            biais a appliquer a chaque channel, format (C_out)
+        :return:
+            BasicTensor de shape (Batch, C_out, h_out, w_out)
+        """
+
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_h = kernel.shape[-2]
+        k_w = kernel.shape[-1]
+
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        # Kernel (C_out, C_in, kernel_height, kernel_width) -> (C_out, C_in * kernel_height * kernel_width)
+        # En notant K = k_h * k_w ca donne (C_out, C_in * K)
+        k = kernel.flatten(start_axis = 1)
+
+
+        # image (B, C, H, W) -> ([K, [B, C, h_out, w_out]])
+        data = (self[...,
+                    u * dilation[0]: u * dilation[0] + stride[0] * (h_out - 1) + 1: stride[0],
+                    v * dilation[1]: v * dilation[1] + stride[1] * (w_out - 1) + 1: stride[1],]
+                   for u in range(0, k_h) for v in range(0, k_w)
+                )
+
+        stacked = BasicTensor.stack(data, axis = -1) # converti en un tensor (B, C, h_out, w_out, K)
+        stacked = stacked.transpose((0, 2, 3, 1, 4)) # passage en (B, h_out, w_out, C, K)
+        flat = stacked.flatten(start_axis = 3) # Devient (B, w_out, h_out, C*K)
+
+        # (B, w_out, h_out, C_in*K) @ (C_out, C_in * K).T ->  donne (B, h_out, w_out, C_out)
+        out = flat @ k.T
+
+        if biais is not None:
+            out = out + biais # ajout du biais
+
+        return out.transpose((0, 3, 1, 2)) # passage vers (B, C_out, h_out, w_out)
+
+    def cross_corr2d_fused(self,
+                           kernel: BasicTensor,
+                           stride,
+                           dilation,
+                           biais : BasicTensor | None):
+        """
+        cross correlation 2D fait avec forward et backward entièrement en numpy sans créer
+        de noeud intermediaire dans le DAG de l'autograd
+
+        Beaucoup plus rapide que cross_corr2d 'classique' et plus rapide que cross_corr2d_im2col.
+        Demande K fois la mémoire de cross_corr2d.
+        """
+        x = self.data  # (B, C_in, H, W)
+        w = kernel.data  # (C_out, C_in, k_h, k_w)
+
+        B, c_in, h_in, w_in = x.shape
+
+        c_out, kc_in,k_h, k_w = w.shape
+
+        if kc_in != c_in:
+            raise ValueError("Kernel shape[1] doesn't match input shape[1]")
+
+        K = k_h * k_w
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        def tranche(u, v):
+            """index de la zone couverte par la case (u, v) du noyau sur les 2 derniers axes."""
+            return (...,
+                    slice(u * dilation[0], u * dilation[0] + stride[0] * (h_out - 1) + 1, stride[0]),
+                    slice(v * dilation[1], v * dilation[1] + stride[1] * (w_out - 1) + 1, stride[1]))
+
+        # ---------- forward ----------
+        cols = np.empty((B, h_out, w_out, c_in, K), dtype = x.dtype)
+
+        # Slice de l'image pour chaque elem du kernel
+        for u in range(0, k_h):
+            for v in range(0, k_w):
+                # On récup la tranche (B, C_in, h_out, w_out), qu'on transforme en (B, h_out, w_out, C_in)
+                # et on la met a l'index de la case du Kernel : (B, h_out, w_out, C_in, K)
+                cols[..., u * k_w + v ] = x[tranche(u, v)].transpose(0, 2, 3, 1)
+
+        # kernel applatit (C_out, C_in, k_h, k_w) -> (C_out, c_in * K) on applatit
+        w_plat = w.reshape((c_out,c_in * K))
+
+        # (B, h_out, w_out, C_in, K) -> (B, h_out, w_out, C_in·K) on applatit aussi
+        cols_plat = cols.reshape((B, h_out, w_out, c_in * K))
+
+        data = cols_plat @ w_plat.T # renvoit (B, h_out, w_out, c_out)
+
+        # Ajout du biais
+        if biais is not None:
+            data += biais.data
+
+        # passage en (B, c_out, h_out, w_out) pour la sortie
+        data = data.transpose((0,3,1,2))
+
+        out = BasicTensor._from_op(data)
+
+        # ----------- backward ------------
+
+        parents = [t for t in (self, kernel, biais) if t is not None]
+        if BasicTensor._needs_grad(*parents):
+            out.requires_grad = True
+            out.parents = parents
+
+            def _backward():
+                g = out.grad.transpose((0, 2, 3, 1)) # inverse du dernier transpose
+
+                # === Recup du biais, on somme tout sauf le dernier axe (C_out,) car on a un biais/channel
+                g_biais = np.sum(g, axis = tuple(range(g.ndim - 1)))
+
+                # === Recup du Kernel
+                g_plat = g.reshape(B*h_out*w_out, c_out)
+                backw_cols_plat = cols_plat.reshape(B*h_out*w_out, c_in * K)
+
+                # g viens de cols_plat @ w_plat.T -> pour recup kernel on fait grad.T @ backw_cols_plat
+                backw_w = g_plat.T @ backw_cols_plat
+                backw_w = backw_w.reshape(w.shape) # on revient a la shape du kernel de base (C_out, C_in, k_h, k_w)
+
+                # === Recup de l'image
+                # g viens de cols_plat @ w_plat.T => cols -> g @ w_plat
+                g_cols = g @ w_plat # les slices (B, h_out, w_out, C_in * K)
+                g_cols = g_cols.reshape((B, h_out, w_out, c_in, K))
+
+                # inverse de la Slice
+                g_x = np.zeros_like(x)
+                for u in range(0, k_h):
+                    for v in range(0, k_w):
+                        # la 'tranche' entière de l'image devient la col du gradient
+                        g_x[tranche(u,v)] += g_cols[..., u * k_w + v].transpose((0, 3, 1, 2))
+
+                # === distrib vers les parents
+                self._accumulate(g_x)
+                kernel._accumulate(backw_w)
+
+                if biais is not None:
+                    biais._accumulate(g_biais)
+
+            out._backward = _backward
+
+        return out
+
+
+    def max_pool2d(self,
+                     kernel:tuple = (2, 2),
+                     stride = None,
+                     dilation= (1,1) ,):
+        """
+        Fait un max pool en 2D suivant un kernel
+
+        :param kernel:
+            tuple decrivant la taille du kernel du max pool
+        :param stride:
+            le nombre de case à sauter dans chaque direction d'image au format (hauteur, largeur).
+            Si 'None', elle devient égale au kernel pour eviter que deux zone se chevauche.
+        :param dilation:
+            espace entre les point du kernel, de shape (hauteur, largeur)
+        :return:
+            BasicTensor de shape (Batch, C, h_out, w_out)
+        """
+
+        if stride is None:
+            stride = kernel
+
+        h_in = self.shape[-2]
+        w_in = self.shape[-1]
+
+        k_h = kernel[0]
+        k_w = kernel[1]
+
+        h_out = (h_in - dilation[0] * (k_h - 1) - 1) // stride[0] + 1
+        w_out = (w_in - dilation[1] * (k_w - 1) - 1) // stride[1] + 1
+
+        # meme chose qu'avec le cross_corr2d
+        data = (self[...,
+        u * dilation[0]: u * dilation[0] + stride[0] * (h_out - 1) + 1: stride[0],
+        v * dilation[1]: v * dilation[1] + stride[1] * (w_out - 1) + 1: stride[1],]
+                   for u in range(0, k_h) for v in range(0, k_w)
+                )
+
+        # reduce pour faire le maximum deux à deux
+        out = reduce(BasicTensor.maximum, data)
+
+        return out
+
+
     def lse(self, axis=-1, keepdims=False):
         """
         Log Sum Exp stable : log(sum(exp(x))) sur un axe
@@ -603,6 +955,10 @@ class BasicTensor:
         -> Utile pour le calcul de loss
         """
         return self.sub(self.lse(axis=axis, keepdims=True))
+
+    # =============
+    # Losses
+    # =============
 
     def naive_cross_entropy(self, target):
         # H(P,Q) = - Sum ( log( Q(x) ) * P(x) )
@@ -669,7 +1025,12 @@ class BasicTensor:
             raise ValueError(f"target shape: {target.shape} dont match this logits shape : {self.shape}")
         return self.sub(target).pow(2).mean()
 
-    # ================ OP de forme
+
+    # =============
+    # OP de forme
+    # =============
+
+
     @property
     def shape(self):
         return self.data.shape
@@ -768,12 +1129,94 @@ class BasicTensor:
     def T(self):
         return self.transpose()
 
+    @staticmethod
+    def stack(tensors, axis = 0):
+        """
+        empile des tensors sur un axe
+        ex: a = [1, 2]  b = [3, 4]  c = [5, 6]
+
+        stack([a, b, c], axis = 0)
+        Donne :
+        a -> [[1, 2],
+        b -> [3, 4],
+        c -> [5, 6]]
+
+         stack([a, b, c], axis = 1)
+         Donne :
+           a  b  c
+           v  v  v
+         [[1, 3, 5],
+          [2, 4, 6]]
+
+         le backward "dépile" le grad vers les tensors d'origine
+
+        :param tensors: list de tensors
+        :param axis: axe pour empiler
+        :return: un nouveau BasicTensor empilé
+        """
+        tensors = list(tensors)
+
+        if not tensors:
+            raise ValueError("Tensor list cannot be empty")
+
+        data = np.stack([tensor.data for tensor in tensors], axis)
+        out = BasicTensor._from_op(data)
+
+        if BasicTensor._needs_grad(*tensors):
+            out.requires_grad = True
+            out.parents = tensors
+
+            def _backward():
+                # Fait l'inverse de stack : on redistribue aux trucs
+                for i, tensor in enumerate(tensors):
+                    tensor._accumulate(np.take(out.grad, i, axis=axis))
+
+            out._backward = _backward
+        return out
+
+    def zero_pad2D(self, padding_size):
+        """
+        Ajoute un padding de zero, en 2D
+        :param padding_size:
+            int ou tuple 2D. Si c'est un int, le padding sera (padding_size * padding_size)
+        :return:
+        """
+        if isinstance(padding_size, int):
+            if padding_size < 0:
+                raise ValueError("Padding size cannot be negative")
+            p = padding_size, padding_size
+        elif isinstance(padding_size, tuple):
+            if len(padding_size) != 2:
+                raise ValueError(f"If Padding size is passed as a tuple, it's len should be equal to two. Got {padding_size}.")
+            if padding_size[0] < 0 or padding_size[1] < 0:
+                raise ValueError("Padding size cannot be negative")
+            p = padding_size
+        else:
+            raise TypeError("Padding size should be either a int or a tuple of len 2")
+
+        original_h = self.data.shape[-2]
+        original_w = self.data.shape[-1]
+
+        data = np.pad(self.data, [(0, 0)] * (self.data.ndim - 2) + [(p[0], p[0]), (p[1], p[1])])
+        out = BasicTensor._from_op(data)
+
+        if BasicTensor._needs_grad(self):
+            out.requires_grad = True
+            out.parents = [self]
+
+            def _backward():
+                self._accumulate(out.grad[..., p[0] : p[0] + original_h, p[1] : p[1] + original_w])
+
+            out._backward = _backward
+
+        return out
+
     # =============
     # Autres OP
     # =============
 
     def argmax(self, axis=-1):
-        return self.data.argmax(axis=axis).astype(dtype=self.data.dtype)
+        return self.data.argmax(axis=axis)
 
     def item(self):
         return self.data.item()

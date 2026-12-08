@@ -149,6 +149,17 @@ class Init:
         """
         param.data = np.zeros(param.shape, dtype=param.dtype)
 
+    @staticmethod
+    def ones_(param: BasicParameter) -> None:
+        """
+        Init qui met tout à 1.
+
+        Utile pour init les biais "multiplicatif".
+
+        :param param: le paramètre à initialiser
+        """
+        param.data = np.ones(param.shape, dtype=param.dtype)
+
     # ================
     # === Helpers internes
     # ================

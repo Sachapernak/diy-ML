@@ -16,6 +16,7 @@ class Optimizer(ABC):
 
         self.params = list(params)
         self.learning_rate = learning_rate
+        self.initial_lr = learning_rate
 
         if not self.params:
             raise ValueError("params must not be empty")
