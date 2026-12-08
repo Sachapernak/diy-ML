@@ -111,10 +111,15 @@ class Normalize(BasicModule):
     """
     def __init__(self, moyenne: float, ecart_type: float):
         super().__init__()
+
         if ecart_type <= 0:
             raise ValueError(f"ecart_type {ecart_type} must be strictly above 0.")
-        self.moyenne = float(moyenne)
-        self.ecart_type = float(ecart_type)
+
+        self.moyenne = np.array(moyenne, dtype=np.float32)
+        self.add_buffer("moyenne", self.moyenne)
+
+        self.ecart_type = np.array(ecart_type, dtype=np.float32)
+        self.add_buffer("ecart_type", self.ecart_type)
 
     def forward(self, x: BasicTensor) -> BasicTensor:
         self._check_is_correct_type(x)
@@ -294,9 +299,14 @@ class BatchNorm2D(BasicModule):
 
         self.running_mean = None
         self.running_var = None
+
         if track_running_stats:
+
             self.running_mean = np.zeros((1,nb_channel, 1, 1), dtype=np.float32)
+            self.add_buffer("running_mean", self.running_mean) # enregistrement dans le state_dict
+
             self.running_var = np.ones((1,nb_channel, 1, 1), dtype=np.float32)
+            self.add_buffer("running_var", self.running_var)
 
         self.reset_parameters()
 

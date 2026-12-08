@@ -4,14 +4,14 @@
 |----|-----------------------------------------------|-------------------------------------------------------------|------------|
 | 00 | Tensor + autograd                             | Les briques de calcul et le backward                        | FINI       |
 | 01 | Module, Linear, init                          | Des modèles avec des paramètres à entraîner                 | FINI   |
-| 02 | SGD → momentum → Adam + boucle d'entraînement | Entraîner pour de vrai, premier jalon : XOR qui converge    | FINI       |
+| 02 | SGD -> momentum -> Adam + boucle d'entraînement | Entraîner pour de vrai, premier jalon : XOR qui converge    | FINI       |
 | 03 | MLP sur MNIST                                 | NN de base                                                  | FINI       |
-| 3.5 | CNN basique                                   | Autre type de NN (branche latérale, pas requis pour le GPT) | En cours   |
+| 3.5 | CNN basique                                   | Autre type de NN (branche paralele, pas requis pour le GPT) | FINI  |
 | 04 | Embedding + bigramme char-level               | Comprendre du texte                                         | -          |
 | 05 | MLP sur fenêtre de N tokens                   | Fenêtre de contexte                                         | -          |
 | 07 | Attention 1 tête + masque causal              | Base des Transformers                                       | -          |
 | 08 | Bloc complet (multi-head, LN, résiduelles)    | Morceau de transformer                                      | -          |
-| 09 | Positions (apprises → RoPE)                   | Encodage de l'ordre des tokens                              | -          |
+| 09 | Positions (apprises -> RoPE)                   | Encodage de l'ordre des tokens                              | -          |
 | 10 | GPT char-level + génération                   | GPT basique                                                 | -          |
 | 11 | BPE, KV cache, top-k/top-p                    | Plus de performances                                        | -          |
 
@@ -83,25 +83,26 @@
 
 ### Plus tard
 - [x] Scheduler du learning rate (cosinus, WSD)
-- [ ] Garder les poids de la meilleure époque, et tester ceux-là
+- [x] Garder les poids de la meilleure époque (`restaurer_meilleur` dans `entrainer_modele`)
+- [ ] (optionnel) Évaluer sur le test les poids de la meilleure époque
 - [ ] K-fold cross validation, ou plusieurs graines de découpage
 - [ ] Un lr réglé par optimiseur avant de les comparer
 - [ ] (optionnel) Augmentation de données, Dropout
 - [ ] (optionnel) Afficher les images mal classées
 
 ### Limites connues
-- Le MLP plafonne vers 98 % : il perd la structure 2D de l'image (→ CNN, étape 06).
-- La démo se trompe sur les écritures absentes de MNIST (9 et 1 "européen" vs ), avec une forte confiance.
+- Le MLP plafonne vers 98 % : il perd la structure 2D de l'image (-> CNN, étape 3.5).
+- La démo se trompe sur les écritures absentes de MNIST (9 et 1 "européen" vs américain), avec une forte confiance.
 - Le test a été fait sur les poids de la dernière époque, pas de la meilleure.
 
-## 06 · CNN basique   [En cours]
+## 3.5 · CNN basique   [OK]
 
 Fait avant les étapes 04 et 05 car c'est la suite des MLP pour MNIST.
 
 ### Fait
 - [x] `ultra_naive_conv` : patchs découpés pixel par pixel, empilés avec `stack`, puis un `@`, simple mais super lent
 - [x] `cross_corr2d` : version "décaler et additionner", plusieurs canaux d'entrée et de sortie, biais, stride, dilatation
-- [x] `cross_corr2d_fused` : im2col + col2im écrit à la main avec une seule opération dans le graphe (46 ms → 14 ms sur une conv du CNN)
+- [x] `cross_corr2d_fused` : im2col + col2im écrit à la main avec une seule opération dans le graphe (46 ms -> 14 ms sur une conv du CNN)
 - [x] `zero_pad2D` : backward = la tranche centrale du gradient
 - [x] Module `Conv2D` : poids `(C_out, C_in, kh, kw)`, biais, He (fan_in = C_in × kh × kw), padding, arguments validés
 - [x] `max_pool2d` générique (noyau, stride, dilatation) : les mêmes tranches que la conv, réduites avec `maximum`
@@ -109,19 +110,28 @@ Fait avant les étapes 04 et 05 car c'est la suite des MLP pour MNIST.
 - [x] `BatchNorm2D` : layer de normalisation
 - [x] Bug mémoire trouvé grâce au CNN : le graphe n'était libéré que par le garbage-collector (8 Go -> 250 Mo une fois corrigé)
 - [x] Bug de la BatchNorm : `n / n - 1` au lieu de `n / (n - 1)`, la variance glissante tombait à 0 (loss val à 150 000)
-- [x] Runs en parallèle dans `mlp_mnist.py` : un processus par seed (`--seeds`, `--epochs`, `--processus`)
+- [x] Runs en parallèle dans `mnist.py` (ex `mlp_mnist.py`) : un processus par seed (`--seeds`, `--epochs`, `--processus`)
 - [x] Tests : conv version naive, gradcheck, équivariance, PyTorch, alignement du padding, gradient du pooling pixel par pixel, libération du graphe, BatchNorm (train, eval, stats glissantes)
 - [x] CNN sur 5 seeds × 7 configurations (avec et sans scheduler) : 98,38 % (AdamW + WSD)
-- [x] CNN avec BatchNorm (16 → 32 filtres, 1 seed) : 98,70 % (AdamW + WSD), pic à 98,92 % (AdEMAMix + WSD)
+- [x] CNN avec BatchNorm (16 -> 32 filtres, 1 seed) : 98,70 % (AdamW + WSD), pic à 98,92 % (AdEMAMix + WSD)
 - [x] Compte-rendu des deux runs : `resultats_cnn_schedulers.md`
 - [x] Renommer `mlp_mnist.py` en `mnist.py`
+- [x] Sauvegarde et chargement des poids :
+  - `state_dict()` / `load_state_dict(strict=...)` dans `BasicModule` 
+  - Buffers : `_buffers` + `add_buffer`
+  - `module_saving.py` : `save` / `load` en `.npz`
+- [x] `common_modeles.py` : factory des modèles et des schedulers pour mnist
+- [x] `mnist.py`
+- [x] Démo : choix MLP / CNN et optimiseur (AdamW + WSD / AdEMAMix), entraînement en arrière-plan avec barre de progression si les poids n'existent pas
 
-### À faire
-- [ ] Sauvegarde et chargement des poids (dans `BasicModule`, avec les buffers comme `running_mean`). Voire le modèle entier : architecture en JSON + un fichier de tensors ?
-- [ ] Démo : intégrer le CNN entraîné, avec un bouton pour passer du MLP au CNN
+### Optionnel
+- [ ] Architecture en JSON à côté des poids, pour recharger un modèle sans connaître sa factory
 - [ ] Démo : une option pour perturber le dessin (décalage, rotation, bruit) et voir le MLP qui marche plus
+- [ ] Démo : garder le choix de l'optimiseur d'un lancement à l'autre
 - [ ] Augmentation de données (décalages +/- n pixels, petites rotations) 
+- [ ] Global average pooling à la place de `Flatten -> Linear` (invariance par translation)
 - [ ] Entraîner sur les 60 000 images, évaluer une seule fois sur les 10 000 du test
+- [ ] Calibration : confiance affichée vs précision réelle (le MLP peut completement se tromper avec des logits de sortie à 99%)
 - [ ] (optionnel) Robustesse au décalage mesurée : précision selon le décalage (0 à 4 pixels), MLP vs CNN, sans réentraîner
 - [ ] (optionnel) Weight decay plus fort ou dropout pour voir si ca influs sur le sur-apprentissage
 - [ ] (optionnel) AdamW + warmup/cosinus vs WSD, sur 5 seeds
@@ -137,11 +147,12 @@ Fait avant les étapes 04 et 05 car c'est la suite des MLP pour MNIST.
 - `cross_corr2d` attend une entrée à 4 axes `(B, C_in, H, W)` : `Unsqueeze(1)` pour les images MNIST
 - `argmax` renvoie les indices en float (à corriger)
 - Le `CosineScheduler` reste à `eta_min` après `total_iters` -> faire une version "cyclique" (comme pytorch)
+- Les `.npz` ne contiennent que les valeurs : il faut la même factory pour recharger.
+- Pas compatible avec un `state_dict` PyTorch (ex: gamma de BatchNorm s'appelle `affine` (PyTorch : `weight`) et on n'a pas `num_batches_tracked`)
+- Un module partagé apparaît deux fois dans le `state_dict` (comme PyTorch)
 
 
 ## Ménage :(
 - [ ] `utils.py` : supprimer la méthode `batch_size` masquée par l'attribut
-- [ ] `interface.py` : la docstring dit encore `-m src.s03_mnist.dessin`
-- [ ] `mlp_mnist.py` : imports inutilisés, "régression linéaire" → "logistique"
 - [ ] `autograd_test.py` : trois tests en double (`one_hot`, `div_backward`, softmax grands logits)
 - [ ] Docstring de `backward()` : décrire la remise à zéro
