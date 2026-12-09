@@ -5,6 +5,23 @@ Récréer tout, du tensor au GPT, en construisant chaque brique soi-même.
 Ce repo est un projet d'apprentissage : je pars des bases du machine learning (un tableau multidimensionnel, un moteur 
 de différentiation automatique) et je monte, étape par étape, jusqu'à un petit modèle de langage génératif, en passant par les MLP et les CNN.
 
+
+## Demo MLP & CNN
+Le projet peut à ce stade entraîner et utiliser des MLP et CNN, avec mon propre autograd, sans jamais utiliser PyTorch pour l'entrainement ou l'inférence. 
+
+La démo permet dessiner un chiffre à la souris pendant que le modèle choisi donne ses probabilités en temps réel.
+
+<p align="center">
+  <img src="docs/demo.gif" width="560" alt="Démo : on dessine un chiffre pendant que le MLP ou le CNN le reconnait en temps réel">
+</p>
+
+Pour tester la demo vous-même : 
+```bash 
+uv run python -m src.s03_mnist.interface
+```
+
+(Peut prendre quelques minutes à charger mnist et entrainer les modèles la première fois que la démo est lancée)
+
 ## Le principe
 
 Chaque étape existe parce que la précédente bloque sur un truc. Un MLP ne prend qu'une entrée de taille fixe, 
